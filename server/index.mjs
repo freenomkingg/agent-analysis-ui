@@ -1908,6 +1908,40 @@ function normalizeDefectSearchTitle(value) {
     .trim()
 }
 
+function compactDefectTitleKeyword(value) {
+  return normalizeDefectSearchTitle(value)
+    .replace(/[\/\\｜|、，,；;:：\s_-]+/g, '')
+    .trim()
+}
+
+function stripDefectTitleGlueWords(value) {
+  return String(value || '')
+    .replace(/支持|适用|相关|配置|优化|需求|测试用例|模板/g, '')
+    .trim()
+}
+
+function defectTitleKeywordVariants(value) {
+  const normalized = normalizeDefectSearchTitle(value)
+  const compact = compactDefectTitleKeyword(value)
+  const variants = [normalized, compact]
+  const stripped = stripDefectTitleGlueWords(compact)
+  if (stripped && stripped !== compact) variants.push(stripped)
+  const parts = normalized.match(/[\u4e00-\u9fffA-Za-z0-9]{2,}/g) || []
+  const usefulParts = parts.filter((part) => !/^testcase$/i.test(part) && !/^\d{3,8}$/.test(part))
+  for (let i = 0; i < usefulParts.length; i++) {
+    const part = usefulParts[i]
+    if (part.length >= 4) variants.push(part)
+    const next = usefulParts[i + 1]
+    if (next && part.length + next.length >= 4) variants.push(`${part}${next}`)
+  }
+  const businessWords = compact.match(/兑换码模板|批量配置|单店卡|单城卡|会员卡|优惠券|价格等级|适用商品|支付宝安心生活|乐刻健身/g) || []
+  variants.push(...businessWords)
+  if (businessWords.length >= 2) {
+    for (let i = 0; i < businessWords.length - 1; i++) variants.push(`${businessWords[i]}${businessWords[i + 1]}`)
+  }
+  return [...new Set(variants.map((x) => String(x || '').trim()).filter((x) => x.length >= 4))]
+}
+
 function deriveReportDefectKeywords(input) {
   const sources = [
     input.testcaseName,
@@ -1920,10 +1954,7 @@ function deriveReportDefectKeywords(input) {
   for (const source of sources) {
     const normalized = normalizeDefectSearchTitle(source)
     if (!normalized) continue
-    keywords.push(normalized)
-    const chineseParts = normalized.match(/[\u4e00-\u9fffA-Za-z0-9]+/g) || []
-    const joined = chineseParts.join('')
-    if (joined && joined !== normalized) keywords.push(joined)
+    keywords.push(...defectTitleKeywordVariants(source))
   }
   return [...new Set(keywords.filter((x) => x.length >= 4))].slice(0, 8)
 }
@@ -1940,19 +1971,9 @@ function deriveReportDefectStoryKeywords(input) {
   for (const source of sources) {
     const normalized = normalizeDefectSearchTitle(source)
     if (!normalized) continue
-    keywords.push(normalized)
-    if (looksLikeGeneratedTestcaseName(source)) {
-      const parts = normalized.match(/[\u4e00-\u9fffA-Za-z0-9]+/g) || []
-      const withoutNoise = parts
-        .filter((part) => !/^testcase$/i.test(part) && !/^\d{8}$/.test(part) && !/^\d{3,4}$/.test(part))
-        .join('')
-      if (withoutNoise && withoutNoise !== normalized) keywords.push(withoutNoise)
-    }
-    const chineseParts = normalized.match(/[\u4e00-\u9fffA-Za-z0-9]+/g) || []
-    const joined = chineseParts.join('')
-    if (joined && joined !== normalized) keywords.push(joined)
+    keywords.push(...defectTitleKeywordVariants(source))
   }
-  return [...new Set(keywords.filter((x) => x.length >= 4))].slice(0, 10)
+  return [...new Set(keywords.filter((x) => x.length >= 4))].slice(0, 16)
 }
 
 function inferDefectLayer(input) {
@@ -2944,10 +2965,13 @@ async function fetchMcpStoryByMqlKeyword(config, tools, keyword, input) {
   const compactKeyword = String(keyword || '').replace(/\s+/g, '').trim()
   const candidates = [
     compactKeyword,
+    ...defectTitleKeywordVariants(keyword),
     ...(compactKeyword.length > 8 ? [compactKeyword.slice(0, 8)] : []),
     ...(compactKeyword.includes('支付宝安心生活') ? ['支付宝安心生活'] : []),
     ...(compactKeyword.includes('支付宝') ? ['支付宝'] : [])
-  ].filter(Boolean)
+  ]
+    .filter(Boolean)
+    .filter((item) => item.length >= 4 && !/^(配置|优化|需求|测试用例|模板)$/.test(item))
   for (const item of [...new Set(candidates)]) {
     const mql = `SELECT \`工作项id\`, \`名称\` FROM \`${FEISHU_PROJECT_KEY}\`.\`story\` WHERE \`名称\` like '%${mqlQuote(item)}%' LIMIT 20`
     try {
@@ -3989,6 +4013,15 @@ function reportDefectRuntimeScript() {
         if (/低|轻微|样式|文案|信息不足|无法验证/.test(risk || '')) return '4';
         return '3';
       }
+      function normalizedRiskLabel(risk) {
+        var text = String(risk || '').trim();
+        if (/可能|疑似|中|低|信息不足|无法验证|未执行|跳过|阻塞|环境|账号|外部|人工|未闭环|不闭环|不能闭环|不可闭环|无法证明|未提供|当前仓库/.test(text)) return '可能存在的风险';
+        if (/高|严重|致命|阻断|失败|fail|bug|缺陷|异常|不一致|错误/.test(text)) return '高风险';
+        return '可能存在的风险';
+      }
+      function canSubmitRisk(risk) {
+        return normalizedRiskLabel(risk) === '高风险';
+      }
       function escapeHtml(text) {
         return String(text || '').replace(/[&<>"']/g, function (ch) {
           return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
@@ -4003,6 +4036,7 @@ function reportDefectRuntimeScript() {
         var codeNode = card.querySelector('code');
         var reportName = document.title.replace(/^测试执行报告 · /, '').trim() || document.title || '测试执行报告';
         var riskLevel = button.dataset.defectRiskLevel || button.dataset.defectSeverity || '';
+        riskLevel = normalizedRiskLabel(riskLevel);
         return {
           reportName: reportName,
           testcaseName: button.dataset.defectTestcaseName || reportName,
@@ -4021,6 +4055,25 @@ function reportDefectRuntimeScript() {
           suggestion: button.dataset.defectSuggestion || '',
           description: button.dataset.defectDescription || ''
         };
+      }
+      function downgradeNonHighRiskButtons() {
+        document.querySelectorAll('[data-defect-title]').forEach(function (button) {
+          var risk = normalizedRiskLabel(button.dataset.defectRiskLevel || button.dataset.defectSeverity || '');
+          button.dataset.defectRiskLevel = risk;
+          var card = button.closest('.issue-card, .risk-card, article') || document.body;
+          var badge = card.querySelector('.badge.fail, .badge.risk, .badge');
+          if (badge && /高风险|中风险|低风险|风险|中|低/.test(badge.textContent || '')) {
+            badge.textContent = risk;
+            if (risk !== '高风险') {
+              badge.classList.remove('fail');
+              badge.classList.add('risk');
+            }
+          }
+          if (canSubmitRisk(risk)) return;
+          var actions = button.closest('.issue-card-actions') || button.parentElement;
+          if (!actions) return;
+          actions.innerHTML = '<span class="defect-inline-status">可能存在的风险：当前证据不足以证明真实缺陷，先保留人工补测；建议补充环境、账号、数据或日志后再提交。</span>';
+        });
       }
       function renderStatus(card, className, html) {
         var status = card && card.querySelector ? card.querySelector('.defect-inline-status') : null;
@@ -4161,6 +4214,12 @@ function reportDefectRuntimeScript() {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
+        var risk = normalizedRiskLabel(button.dataset.defectRiskLevel || button.dataset.defectSeverity || '');
+        if (!canSubmitRisk(risk)) {
+          var riskCard = button.closest('.issue-card, .risk-card, article') || document.body;
+          renderStatus(riskCard, '', '可能存在的风险：当前证据不足以证明真实缺陷，先保留人工补测；建议补充环境、账号、数据或日志后再提交。');
+          return;
+        }
         var card = button.closest('.issue-card, .risk-card, article') || document.body;
         var payload = payloadFromButton(button);
         button.disabled = true;
@@ -4180,6 +4239,11 @@ function reportDefectRuntimeScript() {
           renderStatus(card, 'error', escapeHtml(data.error || data.message || err.message || '提交失败'));
         });
       }, true);
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', downgradeNonHighRiskButtons);
+      } else {
+        downgradeNonHighRiskButtons();
+      }
     })();
   </script>`
 }
@@ -4329,17 +4393,17 @@ function parseCaseAgentResult(testcase, payload, rawText) {
 function normalizeExecutionRiskLevel(value, status = '') {
   const text = String(value || '').trim()
   const statusText = String(status || '').toLowerCase()
-  if (/高|严重|致命|阻断|失败|fail|bug|缺陷|异常|不一致|错误|风险/.test(text)) return '高风险'
-  if (/低|信息不足|无法验证|未执行|跳过|阻塞|blocked|skip|环境|账号|外部|人工/.test(text)) return '低风险'
-  if (statusText === 'fail' || statusText === 'risk') return '高风险'
-  if (statusText === 'blocked' || statusText === 'skip') return '低风险'
-  return text || '低风险'
+  if (/可能|疑似|中|低|信息不足|无法验证|未执行|跳过|阻塞|blocked|skip|环境|账号|外部|人工|未闭环|不闭环|不能闭环|不可闭环|无法证明|未提供|当前仓库/.test(text)) {
+    return '可能存在的风险'
+  }
+  if (/高|严重|致命|阻断|失败|fail|bug|缺陷|异常|不一致|错误/.test(text)) return '高风险'
+  if (statusText === 'fail') return '高风险'
+  return '可能存在的风险'
 }
 
 function shouldSubmitExecutionIssue(issue, result) {
   const level = normalizeExecutionRiskLevel(issue?.riskLevel, result?.status)
-  const status = String(result?.status || '').toLowerCase()
-  return level === '高风险' || status === 'fail' || status === 'risk'
+  return level === '高风险'
 }
 
 function testcaseCaseExecutionPrompt({ testcase, selected, userQuestion, contextSummary }) {
@@ -4356,11 +4420,11 @@ function testcaseCaseExecutionPrompt({ testcase, selected, userQuestion, context
     '- 只针对本条用例确认代码、配置、接口契约或可运行命令是否支撑预期。',
     '- 可运行局部只读检查、构建、lint、单测；不要修改业务代码，不要执行破坏性命令。',
     '- 若依赖账号、外部环境、数据库写权限或真实设备导致不能真实执行，标记 blocked 或 skip，并给出人工补测步骤。',
-    '- 风险分级必须区分：确认代码/接口/配置存在问题或断言失败时标为“高风险”；信息不足、账号/环境/外部服务不可用、无法真实验证时标为“低风险”，不要当成真实缺陷。',
+    '- 风险分级必须区分：确认代码/接口/配置存在问题或断言失败时标为“高风险”；信息不足、账号/环境/外部服务不可用、当前仓库无法闭环验证、只是疑似或可能影响时标为“可能存在的风险”，不要当成真实缺陷。',
     '- 输出必须是 JSON 对象，不要 Markdown 围栏。',
     '',
     '输出 JSON 格式：',
-    '{"id":"TC_xxx","title":"...","module":"...","priority":"P0/P1/P2","status":"pass/fail/blocked/skip/risk","method":"验证方式","evidence":"证据摘要","note":"备注或人工补测","issues":[{"title":"问题标题","riskLevel":"高风险/低风险","impact":"影响范围","evidence":"证据","codePath":"相关代码路径或类名","analysis":"缺陷分析/归因依据","reproduce":"复现或验证步骤","suggestion":"修复建议"}]}',
+    '{"id":"TC_xxx","title":"...","module":"...","priority":"P0/P1/P2","status":"pass/fail/blocked/skip/risk","method":"验证方式","evidence":"证据摘要","note":"备注或人工补测","issues":[{"title":"问题标题","riskLevel":"高风险/可能存在的风险","impact":"影响范围","evidence":"证据","codePath":"相关代码路径或类名","analysis":"缺陷分析/归因依据","reproduce":"复现或验证步骤","suggestion":"修复建议"}]}',
     '',
     '### 本条用例 Markdown',
     '```markdown',
@@ -4400,12 +4464,12 @@ function testcaseBatchExecutionPrompt({ batch, selected, userQuestion, contextSu
     '- 逐条判断每条用例是否被当前仓库代码、配置、接口契约或可运行命令支撑。',
     '- 可运行局部只读检查、构建、lint、单测；不要修改业务代码，不要执行破坏性命令。',
     '- 若依赖账号、外部环境、数据库写权限或真实设备导致不能真实执行，标记 blocked 或 skip，并给出人工补测步骤。',
-    '- 风险分级必须区分：确认代码/接口/配置存在问题或断言失败时标为“高风险”；信息不足、账号/环境/外部服务不可用、无法真实验证时标为“低风险”，不要当成真实缺陷。',
+    '- 风险分级必须区分：确认代码/接口/配置存在问题或断言失败时标为“高风险”；信息不足、账号/环境/外部服务不可用、当前仓库无法闭环验证、只是疑似或可能影响时标为“可能存在的风险”，不要当成真实缺陷。',
     '- 如果命中项目内测试风险规则，note 或 issues 中必须给出风险提示、可尝试的模拟方式、修复建议；不能只写“需人工验证”。',
     '- 输出必须是 JSON 数组，不要 Markdown 围栏；数组元素顺序需与输入用例顺序保持一致。',
     '',
     '输出 JSON 格式：',
-    '[{"id":"TC_xxx","title":"...","module":"...","priority":"P0/P1/P2","status":"pass/fail/blocked/skip/risk","method":"验证方式","evidence":"证据摘要","note":"备注或人工补测","issues":[{"title":"问题标题","riskLevel":"高风险/低风险","impact":"影响范围","evidence":"证据","codePath":"相关代码路径或类名","analysis":"缺陷分析/归因依据","reproduce":"复现或验证步骤","suggestion":"修复建议"}]}]',
+    '[{"id":"TC_xxx","title":"...","module":"...","priority":"P0/P1/P2","status":"pass/fail/blocked/skip/risk","method":"验证方式","evidence":"证据摘要","note":"备注或人工补测","issues":[{"title":"问题标题","riskLevel":"高风险/可能存在的风险","impact":"影响范围","evidence":"证据","codePath":"相关代码路径或类名","analysis":"缺陷分析/归因依据","reproduce":"复现或验证步骤","suggestion":"修复建议"}]}]',
     '',
     '### 本批测试用例 Markdown',
     caseBlocks,
@@ -4639,7 +4703,7 @@ function buildTestcaseExecutionHtmlReport({ selected, results, reportName, provi
                 data-defect-analysis="${escapeHtmlAttr(issue.analysis || '')}"
                 data-defect-reproduce="${escapeHtmlAttr(issue.reproduce || '')}"
                 data-defect-suggestion="${escapeHtmlAttr(issue.suggestion || '')}">提交到飞书缺陷</button>
-            </div>` : `<div class="issue-card-actions"><span class="defect-inline-status">低风险：信息不足或当前环境无法验证，先保留人工补测，不直接提交缺陷。</span></div>`}
+            </div>` : `<div class="issue-card-actions"><span class="defect-inline-status">可能存在的风险：当前证据不足以证明真实缺陷，先保留人工补测；建议按复现/验证方式补充环境、账号、数据或日志后再提交。</span></div>`}
           </article>`).join('')
     : '<article class="issue-card empty-state"><h3>未发现明确失败问题</h3><p>当前逐条执行未识别出可直接提交的缺陷；仍需结合真实环境账号、数据和外部服务做人工确认。</p></article>'
   const manualResults = results.filter((x) => x.status !== 'pass')
