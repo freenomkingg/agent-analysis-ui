@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "description": "本地知识库 SQL 复用专用分库分表规则。涉及 user_id 路由时必须使用该配置计算，不要手算。",
+  "rules": {
+    "leoao_user_coupon": {
+      "database": {
+        "prefix": "leoao_user_coupon_",
+        "expression": "((userId / 4) % 4) + 1"
+      },
+      "tables": {
+        "user_coupon": {
+          "prefix": "user_coupon_",
+          "expression": "userId % 4"
+        }
+      }
+    },
+    "lefit_prize": {
+      "database": {
+        "prefix": "lefit_prize_",
+        "expression": "(userId / 16) % 4"
+      },
+      "tables": {
+        "prize_record": {
+          "prefix": "prize_record_",
+          "expression": "userId % 16"
+        },
+        "score_account": {
+          "prefix": "score_account_",
+          "expression": "userId % 4"
+        },
+        "score_record": {
+          "prefix": "score_record_",
+          "expression": "userId % 16"
+        },
+        "score_record_detail": {
+          "prefix": "score_record_detail_",
+          "expression": "userId % 16"
+        },
+        "operation_record": {
+          "prefix": "operation_record_",
+          "expression": "userId % 32"
+        }
+      }
+    }
+  }
+}

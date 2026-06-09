@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "profileName": "default-xmind-direct-import-mixed",
+  "description": "Markdown -> XMind 直接导入的默认个人风格画像。更贴近业务主题脑图：先按业务主题分组，再展开规则、接口、后台、埋点与关键用例。",
+  "sourceSamples": [
+    "/Users/wangchengjun/Desktop/beifen/其余事项/测试用例/多品牌乐币融合激励与结算.xmind",
+    "/Users/wangchengjun/Desktop/beifen/其余事项/测试用例/邀请进度模块多品牌兼容&活动专区.xmind"
+  ],
+  "rootTitlePattern": "{requirement}",
+  "groupingOrder": ["module", "scene", "case"],
+  "preferredTopLevelBuckets": ["需求背景", "前台", "后台", "接口", "埋点"],
+  "caseTitlePattern": "{caseId} {title}",
+  "nodeStyle": "mixed",
+  "stepExpandMode": "all",
+  "expectedExpandMode": "all",
+  "fieldVisibility": {
+    "preconditions": "node",
+    "testData": "node",
+    "cleanup": "tail",
+    "remarks": "tail",
+    "smoke": "inline",
+    "coverage": "tail"
+  },
+  "compactFields": ["smoke", "coverage", "cleanup", "remarks"],
+  "maxNodeTextLength": 24,
+  "tailSections": ["假设说明", "执行前补充项", "补充说明"],
+  "moduleStyleNotes": [
+    "一级节点优先使用业务主题，例如：邀请进度、活动专区、后台、埋点、乐币任务优化。",
+    "若技术文档已按前台/后台/接口/埋点组织，Markdown 应继承该业务结构，不要强行改写成测试分类。",
+    "接口信息优先挂在对应业务主题下，而不是单独堆在文末。",
+    "只调整脑图风格与层级组织，不降低原始用例细度，不减少步骤、断言、字段或用例数量。"
+  ],
+  "technicalDocFocus": [
+    "接口定义：服务名、方法名、入参字段、出参字段、错误码、枚举、分页、排序、时间字段单位。",
+    "实现细节：依赖服务、配置开关、Apollo/DB/缓存/MQ、上下游联动、状态流转、兼容逻辑。",
+    "高风险专项：并发、幂等、精度/舍入/金额或积分累计、异步一致性、重复提交、边界值。"
+  ],
+  "markdownRules": [
+    "优先使用短标题节点，不把长段说明直接挂在高层节点。",
+    "一级分组优先体现业务主题，而不是测试分类；需求背景可保留，但技术细节要分摊到具体业务节点下。",
+    "TC 节点标题保持短句，默认使用“TC-001 标题”样式。",
+    "步骤节点保持原有细度，默认逐条展开；单个节点尽量一句话，避免超过 maxNodeTextLength 太多。",
+    "预期结果保持原有细度，默认逐条展开，不因风格调整而合并断言。",
+    "冒烟、覆盖层、清理、备注等辅助信息不要占据主干层级，尽量内联或沉到末级节点。",
+    "接口、实现、配置、埋点等技术文档内容要写进对应业务主题和测试点，不要只停留在文档信息区。",
+    "风格调整只改变分组与节点呈现方式，不改变原始测试点覆盖范围与信息密度。",
+    "文档型头部信息控制在最小必要范围，避免导入 XMind 后根节点过重。"
+  ]
+}

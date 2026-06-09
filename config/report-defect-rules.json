@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "description": "测试执行报告直连飞书缺陷的显式映射。命中关键词后自动补齐关联需求和经办人；不要在这里写不确定的默认值。",
+  "rules": [
+    {
+      "id": "invite-friend-chain",
+      "name": "邀请好友链路优化",
+      "enabled": true,
+      "match": "any",
+      "keywords": [
+        "邀请好友链路优化",
+        "邀请列表派生 status=3",
+        "InvitationGameJsonrpc",
+        "活动整体验证使用 game.endTime"
+      ],
+      "storyId": "6979270732",
+      "owner": "7524105764856659996",
+      "severity": 2
+    }
+  ]
+}
