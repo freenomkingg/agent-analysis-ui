@@ -3796,6 +3796,411 @@ function escapeHtmlAttr(value) {
   return escapeHtmlText(value).replace(/'/g, '&#39;')
 }
 
+function reportDefectRuntimeCss() {
+  return `<style data-agent-report-defect-runtime>
+    th {
+      position: static !important;
+      top: auto !important;
+      z-index: auto !important;
+    }
+    .timeline-item .command-block {
+      grid-column: 1 / -1 !important;
+      width: 100% !important;
+    }
+    .defect-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(15, 23, 42, 0.52);
+    }
+    .defect-modal-backdrop.is-open { display: flex; }
+    .defect-modal {
+      width: min(920px, 100%);
+      max-height: min(88vh, 820px);
+      overflow: auto;
+      border: 1px solid #d9e2ef;
+      border-radius: 10px;
+      background: #fff;
+      box-shadow: 0 30px 90px rgba(15, 23, 42, 0.28);
+      padding: 24px;
+    }
+    .defect-modal h3 {
+      margin: 0;
+      color: #101828;
+      font-size: 22px;
+      line-height: 1.35;
+      letter-spacing: 0;
+    }
+    .defect-modal p {
+      margin: 8px 0 0;
+      color: #667085;
+      font-size: 13px;
+      line-height: 1.65;
+    }
+    .defect-review-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .defect-review-strip span {
+      display: inline-flex;
+      align-items: center;
+      min-height: 26px;
+      border: 1px solid #dbe7f5;
+      border-radius: 999px;
+      background: #f8fafc;
+      color: #344054;
+      font-size: 12px;
+      font-weight: 800;
+      padding: 4px 10px;
+    }
+    .defect-review-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .defect-review-item {
+      min-width: 0;
+      border: 1px solid #e4eaf2;
+      border-radius: 8px;
+      background: #f8fafc;
+      padding: 10px 12px;
+    }
+    .defect-review-item--wide { grid-column: 1 / -1; }
+    .defect-review-item span {
+      display: block;
+      margin-bottom: 5px;
+      color: #667085;
+      font-size: 12px;
+      font-weight: 800;
+    }
+    .defect-review-item strong {
+      display: block;
+      color: #1d2939;
+      font-size: 13px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .defect-form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid #e4eaf2;
+    }
+    .defect-field {
+      display: grid;
+      gap: 6px;
+      color: #344054;
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .defect-field input,
+    .defect-field select {
+      width: 100%;
+      min-height: 40px;
+      border: 1px solid #d0d5dd;
+      border-radius: 8px;
+      background: #fff;
+      color: #101828;
+      font: inherit;
+      padding: 8px 10px;
+    }
+    .defect-field input:focus,
+    .defect-field select:focus {
+      outline: 2px solid rgba(37, 99, 235, 0.18);
+      border-color: rgba(37, 99, 235, 0.48);
+    }
+    .defect-modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .defect-modal-actions button {
+      min-height: 38px;
+      border: 1px solid #d0d5dd;
+      border-radius: 8px;
+      background: #fff;
+      color: #344054;
+      font: inherit;
+      font-weight: 800;
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+    .defect-modal-actions .primary {
+      border-color: #2563eb;
+      background: #2563eb;
+      color: #fff;
+      box-shadow: 0 8px 18px rgba(37, 99, 235, 0.18);
+    }
+    .defect-modal-actions button:disabled { cursor: not-allowed; opacity: 0.62; }
+    .defect-modal-status,
+    .defect-inline-status {
+      margin-top: 12px;
+      border: 1px solid #cfe0f7;
+      border-radius: 8px;
+      background: #eff6ff;
+      color: #2563eb;
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.55;
+      padding: 10px 12px;
+    }
+    .defect-modal-status.error,
+    .defect-inline-status.error {
+      border-color: rgba(180, 35, 24, 0.24);
+      background: #fef3f2;
+      color: #b42318;
+    }
+    .defect-modal-status.success,
+    .defect-inline-status.success {
+      border-color: rgba(6, 118, 71, 0.24);
+      background: #ecfdf3;
+      color: #067647;
+    }
+    @media (max-width: 760px) {
+      .defect-modal { padding: 18px; }
+      .defect-review-grid,
+      .defect-form-grid { grid-template-columns: 1fr; }
+    }
+  </style>`
+}
+
+function reportDefectRuntimeScript() {
+  return `<script data-agent-report-defect-runtime>
+    (function () {
+      if (window.__agentReportDefectRuntimeV2) return;
+      window.__agentReportDefectRuntimeV2 = true;
+      var currentPayload = null;
+      var currentStatus = null;
+      function severityFromRisk(risk) {
+        if (/致命|阻断|崩溃|白屏/.test(risk || '')) return '1';
+        if (/高|严重|失败|缺陷/.test(risk || '')) return '2';
+        if (/中|一般/.test(risk || '')) return '3';
+        if (/低|轻微|样式|文案|信息不足|无法验证/.test(risk || '')) return '4';
+        return '3';
+      }
+      function escapeHtml(text) {
+        return String(text || '').replace(/[&<>"']/g, function (ch) {
+          return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+        });
+      }
+      function fieldText(value, fallback) {
+        var text = String(value || '').trim();
+        return text || fallback || '-';
+      }
+      function payloadFromButton(button) {
+        var card = button.closest('.issue-card, .risk-card, article') || document.body;
+        var codeNode = card.querySelector('code');
+        var reportName = document.title.replace(/^测试执行报告 · /, '').trim() || document.title || '测试执行报告';
+        var riskLevel = button.dataset.defectRiskLevel || button.dataset.defectSeverity || '';
+        return {
+          reportName: reportName,
+          testcaseName: button.dataset.defectTestcaseName || reportName,
+          caseId: button.dataset.defectCaseId || '',
+          reportUrl: window.location.href,
+          issueTitle: button.dataset.defectTitle || '',
+          riskLevel: riskLevel,
+          severity: severityFromRisk(riskLevel),
+          source: button.dataset.defectSource || document.title || '测试执行报告',
+          module: button.dataset.defectModule || '',
+          codePath: button.dataset.defectCodePath || (codeNode ? codeNode.textContent : ''),
+          impact: button.dataset.defectImpact || '',
+          evidence: button.dataset.defectEvidence || '',
+          defectAnalysis: button.dataset.defectAnalysis || '',
+          reproduceSteps: button.dataset.defectReproduce || '',
+          suggestion: button.dataset.defectSuggestion || '',
+          description: button.dataset.defectDescription || ''
+        };
+      }
+      function renderStatus(card, className, html) {
+        var status = card && card.querySelector ? card.querySelector('.defect-inline-status') : null;
+        if (!status && card) {
+          status = document.createElement('div');
+          card.appendChild(status);
+        }
+        if (!status) return null;
+        status.className = 'defect-inline-status' + (className ? ' ' + className : '');
+        status.innerHTML = html;
+        return status;
+      }
+      function postDefect(payload) {
+        return fetch('/api/report-defects/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }).then(function (res) {
+          return res.text().then(function (text) {
+            var data = {};
+            try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { message: text }; }
+            if (!res.ok) {
+              var err = new Error(data.error || data.message || '提交失败');
+              err.data = data;
+              throw err;
+            }
+            return data;
+          });
+        });
+      }
+      function missingLabel(name) {
+        return ({ owner: '经办人', storyId: '关联需求', severity: '严重程度' })[name] || name;
+      }
+      function renderReview(modal, payload, missingFields) {
+        var missing = Array.isArray(missingFields) && missingFields.length
+          ? missingFields.map(missingLabel).join('、')
+          : '已自动补齐必要字段';
+        modal.querySelector('[data-role="review"]').innerHTML =
+          '<div class="defect-review-strip">' +
+            '<span>缺失项：' + escapeHtml(missing) + '</span>' +
+            '<span>风险：' + escapeHtml(fieldText(payload.riskLevel, '未标注')) + '</span>' +
+            '<span>严重程度：' + escapeHtml(fieldText(payload.severity, '3')) + '</span>' +
+          '</div>' +
+          '<div class="defect-review-grid">' +
+            '<div class="defect-review-item defect-review-item--wide"><span>标题</span><strong>' + escapeHtml(fieldText(payload.issueTitle || payload.title)) + '</strong></div>' +
+            '<div class="defect-review-item"><span>用例</span><strong>' + escapeHtml(fieldText([payload.caseId, payload.testcaseName].filter(Boolean).join(' · '))) + '</strong></div>' +
+            '<div class="defect-review-item"><span>模块</span><strong>' + escapeHtml(fieldText(payload.module)) + '</strong></div>' +
+            '<div class="defect-review-item"><span>影响范围</span><strong>' + escapeHtml(fieldText(payload.impact)) + '</strong></div>' +
+            '<div class="defect-review-item"><span>代码位置</span><strong>' + escapeHtml(fieldText(payload.codePath)) + '</strong></div>' +
+            '<div class="defect-review-item defect-review-item--wide"><span>证据</span><strong>' + escapeHtml(fieldText(payload.evidence)) + '</strong></div>' +
+            '<div class="defect-review-item defect-review-item--wide"><span>缺陷分析</span><strong>' + escapeHtml(fieldText(payload.defectAnalysis || payload.analysis)) + '</strong></div>' +
+            '<div class="defect-review-item"><span>复现/验证</span><strong>' + escapeHtml(fieldText(payload.reproduceSteps || payload.reproduce)) + '</strong></div>' +
+            '<div class="defect-review-item"><span>修复建议</span><strong>' + escapeHtml(fieldText(payload.suggestion)) + '</strong></div>' +
+          '</div>';
+      }
+      function ensureModal() {
+        var existing = document.querySelector('.defect-modal-backdrop[data-agent-report-defect-modal]');
+        if (existing) return existing;
+        document.querySelectorAll('.defect-modal-backdrop:not([data-agent-report-defect-modal])').forEach(function (node) {
+          node.remove();
+        });
+        var wrap = document.createElement('div');
+        wrap.className = 'defect-modal-backdrop';
+        wrap.setAttribute('data-agent-report-defect-modal', 'true');
+        wrap.innerHTML =
+          '<div class="defect-modal" role="dialog" aria-modal="true">' +
+            '<h3>确认飞书缺陷信息</h3>' +
+            '<p>系统会先按测试用例名匹配需求，并按代码归属、提交人或规则推断负责人；只在缺必要字段时需要补齐。</p>' +
+            '<div data-role="review"></div>' +
+            '<div class="defect-form-grid">' +
+              '<label class="defect-field"><span>经办人</span><input name="owner" placeholder="姓名、邮箱或 user_key" autocomplete="off"></label>' +
+              '<label class="defect-field"><span>关联需求</span><input name="storyId" placeholder="需求 ID 或飞书项目链接" autocomplete="off"></label>' +
+              '<label class="defect-field"><span>严重程度</span><select name="severity"><option value="2">2 - 严重</option><option value="1">1 - 致命</option><option value="3">3 - 一般</option><option value="4">4 - 轻微</option><option value="5">5 - 建议</option></select></label>' +
+            '</div>' +
+            '<div class="defect-modal-status" hidden></div>' +
+            '<div class="defect-modal-actions"><button type="button" data-role="cancel">取消</button><button type="button" class="primary" data-role="submit">提交缺陷</button></div>' +
+          '</div>';
+        document.body.appendChild(wrap);
+        wrap.querySelector('[data-role="cancel"]').addEventListener('click', function () { wrap.classList.remove('is-open'); });
+        wrap.addEventListener('click', function (event) { if (event.target === wrap) wrap.classList.remove('is-open'); });
+        wrap.querySelector('[data-role="submit"]').addEventListener('click', function () { submitModal(wrap); });
+        return wrap;
+      }
+      function showModal(payload, status, message, missingFields) {
+        currentPayload = payload;
+        currentStatus = status;
+        var modal = ensureModal();
+        modal.querySelector('[name="owner"]').value = payload.owner || '';
+        modal.querySelector('[name="storyId"]').value = payload.storyId || '';
+        modal.querySelector('[name="severity"]').value = payload.severity || '3';
+        renderReview(modal, payload, missingFields || []);
+        var modalStatus = modal.querySelector('.defect-modal-status');
+        modalStatus.hidden = false;
+        modalStatus.className = 'defect-modal-status';
+        modalStatus.textContent = message || '请确认信息后提交。';
+        modal.classList.add('is-open');
+        var firstMissing = missingFields && missingFields.indexOf('storyId') >= 0 ? 'storyId' : 'owner';
+        var input = modal.querySelector('[name="' + firstMissing + '"]') || modal.querySelector('[name="owner"]');
+        if (input) input.focus();
+      }
+      function submitModal(modal) {
+        var status = modal.querySelector('.defect-modal-status');
+        var submitButton = modal.querySelector('[data-role="submit"]');
+        var payload = Object.assign({}, currentPayload || {}, {
+          owner: modal.querySelector('[name="owner"]').value,
+          storyId: modal.querySelector('[name="storyId"]').value,
+          severity: modal.querySelector('[name="severity"]').value
+        });
+        currentPayload = payload;
+        renderReview(modal, payload, []);
+        status.hidden = false;
+        status.className = 'defect-modal-status';
+        status.textContent = '正在提交到飞书项目...';
+        if (submitButton) submitButton.disabled = true;
+        postDefect(payload).then(function (data) {
+          var html = '缺陷已创建：<a href="' + escapeHtml(data.url || '#') + '" target="_blank" rel="noreferrer">' + escapeHtml(data.workItemId || data.title || '打开飞书缺陷') + '</a>';
+          status.className = 'defect-modal-status success';
+          status.innerHTML = html;
+          if (currentStatus) {
+            currentStatus.className = 'defect-inline-status success';
+            currentStatus.innerHTML = html;
+          }
+          window.setTimeout(function () { modal.classList.remove('is-open'); }, 900);
+        }).catch(function (err) {
+          var data = err.data || {};
+          status.className = 'defect-modal-status error';
+          status.textContent = data.error || data.message || err.message || '提交失败';
+          if (submitButton) submitButton.disabled = false;
+          if (data.payload) {
+            currentPayload = Object.assign({}, payload, data.payload || {});
+            renderReview(modal, currentPayload, data.missingFields || []);
+          }
+        });
+      }
+      document.addEventListener('click', function (event) {
+        var button = event.target && event.target.closest ? event.target.closest('[data-defect-title]') : null;
+        if (!button) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        var card = button.closest('.issue-card, .risk-card, article') || document.body;
+        var payload = payloadFromButton(button);
+        button.disabled = true;
+        var status = renderStatus(card, '', '正在提交到飞书项目...');
+        postDefect(payload).then(function (data) {
+          renderStatus(card, 'success', '缺陷已创建：<a href="' + escapeHtml(data.url || '#') + '" target="_blank" rel="noreferrer">' + escapeHtml(data.workItemId || data.title || '打开飞书缺陷') + '</a>');
+        }).catch(function (err) {
+          var data = err.data || {};
+          button.disabled = false;
+          if (data.missingFields) {
+            var nextPayload = Object.assign({}, payload, data.payload || {});
+            var msg = data.message || '自动补齐后仍需确认字段。';
+            renderStatus(card, '', escapeHtml(msg));
+            showModal(nextPayload, status, msg, data.missingFields || []);
+            return;
+          }
+          renderStatus(card, 'error', escapeHtml(data.error || data.message || err.message || '提交失败'));
+        });
+      }, true);
+    })();
+  </script>`
+}
+
+function injectReportDefectRuntime(content) {
+  const raw = String(content || '')
+  if (!/\bdata-defect-title\b/.test(raw)) return raw
+  const cleaned = raw
+    .replace(/<style\b[^>]*data-agent-report-defect-runtime[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*data-agent-report-defect-runtime[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b(?![^>]*data-agent-report-defect-runtime)[^>]*>[\s\S]*?\/api\/report-defects\/submit[\s\S]*?<\/script>/gi, '')
+  const css = reportDefectRuntimeCss()
+  const script = reportDefectRuntimeScript()
+  const withCss = /<\/head>/i.test(cleaned)
+    ? cleaned.replace(/<\/head>/i, `${css}\n</head>`)
+    : `${css}\n${cleaned}`
+  return /<\/body>/i.test(withCss)
+    ? withCss.replace(/<\/body>/i, `${script}\n</body>`)
+    : `${withCss}\n${script}`
+}
+
 function compactOneLine(value, max = 160) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
   return text.length > max ? `${text.slice(0, max)}…` : text
@@ -4512,9 +4917,6 @@ function buildTestcaseExecutionHtmlReport({ selected, results, reportName, provi
       vertical-align: top;
     }
     th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
       background: #f8fafc;
       color: #344054;
       font-weight: 900;
@@ -4556,6 +4958,10 @@ function buildTestcaseExecutionHtmlReport({ selected, results, reportName, provi
       line-height: 1.4;
     }
     .timeline-item p { margin: 0; color: #475467; }
+    .timeline-item .command-block {
+      grid-column: 1 / -1;
+      width: 100%;
+    }
     .command-block, .evidence-block {
       margin-top: 10px;
       border: 1px solid #263040;
@@ -4845,88 +5251,7 @@ function buildTestcaseExecutionHtmlReport({ selected, results, reportName, provi
       background: var(--pass-soft);
       color: var(--pass);
     }
-    .defect-modal-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 60;
-      display: none;
-      align-items: center;
-      justify-content: center;
-      background: rgba(15, 23, 42, 0.48);
-      padding: 20px;
-    }
-    .defect-modal-backdrop.is-open { display: flex; }
-    .defect-modal {
-      width: min(600px, 100%);
-      max-height: min(86vh, 760px);
-      overflow: auto;
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      background: var(--panel);
-      box-shadow: 0 28px 80px rgba(15, 23, 42, 0.24);
-      padding: 22px;
-    }
-    .defect-modal h3 { margin: 0 0 6px; font-size: 20px; }
-    .defect-modal p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
-    .defect-form-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-    }
-    .defect-field {
-      display: grid;
-      gap: 6px;
-      color: #344054;
-      font-size: 13px;
-      font-weight: 800;
-    }
-    .defect-field input, .defect-field select {
-      width: 100%;
-      min-height: 38px;
-      border: 1px solid var(--line);
-      border-radius: 9px;
-      background: #fff;
-      color: var(--text);
-      font: inherit;
-      padding: 8px 10px;
-    }
-    .defect-field input:focus, .defect-field select:focus {
-      outline: 2px solid rgba(37, 99, 235, 0.18);
-      border-color: rgba(37, 99, 235, 0.48);
-    }
-    .defect-modal-actions {
-      display: flex;
-      justify-content: flex-end;
-      gap: 8px;
-      margin-top: 15px;
-    }
-    .defect-modal-actions button {
-      min-height: 36px;
-      border: 1px solid var(--line);
-      border-radius: 9px;
-      background: #fff;
-      color: var(--text);
-      font: inherit;
-      font-weight: 800;
-      padding: 8px 13px;
-      cursor: pointer;
-    }
-    .defect-modal-actions .primary {
-      border-color: var(--brand);
-      background: linear-gradient(180deg, #3478ff 0%, var(--brand) 100%);
-      color: #fff;
-      box-shadow: 0 8px 18px rgba(37, 99, 235, 0.18);
-    }
-    .defect-modal-status {
-      margin-top: 12px;
-      border-radius: 9px;
-      padding: 10px 12px;
-      background: var(--brand-soft);
-      color: var(--brand);
-      font-weight: 800;
-    }
-    .defect-modal-status.error { background: var(--fail-soft); color: var(--fail); }
-    .defect-modal-status.success { background: var(--pass-soft); color: var(--pass); }
+    ${reportDefectRuntimeCss().replace(/^<style[^>]*>|<\/style>$/g, '')}
     @media (max-width: 760px) {
       .report-shell {
         max-width: none;
@@ -5249,7 +5574,7 @@ async function runParallelTestcaseExecute({ provider, app, branch, question, cwd
   await mkdir(OBSIDIAN_TESTCASE_DIR, { recursive: true })
   const reportName = `testcase_execute_report_${testcaseReportStamp()}_${safeReportSlug(selected.fileName)}.html`
   const reportPath = path.join(OBSIDIAN_TESTCASE_DIR, reportName)
-  const html = buildTestcaseExecutionHtmlReport({
+  const html = injectReportDefectRuntime(buildTestcaseExecutionHtmlReport({
     selected,
     results,
     reportName,
@@ -5259,7 +5584,7 @@ async function runParallelTestcaseExecute({ provider, app, branch, question, cwd
     userQuestion,
     contextSummary,
     testRisk
-  })
+  }))
   await writeFile(reportPath, html, 'utf8')
   const pass = results.filter((x) => x.status === 'pass').length
   const fail = results.filter((x) => x.status === 'fail').length
@@ -6680,9 +7005,6 @@ HTML 骨架如下。可按实际内容增删 section 和 panel，但 class 名�
       vertical-align: top;
     }
     th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
       background: #f8fafc;
       color: #344054;
       font-weight: 900;
@@ -6722,6 +7044,10 @@ HTML 骨架如下。可按实际内容增删 section 和 panel，但 class 名�
     .timeline-item h3 {
       margin: 0;
       font-size: 15px;
+    }
+    .timeline-item .command-block {
+      grid-column: 1 / -1;
+      width: 100%;
     }
     .command-block, .evidence-block {
       margin-top: 10px;
@@ -6800,75 +7126,7 @@ HTML 骨架如下。可按实际内容增删 section 和 panel，但 class 名�
       background: var(--fail-soft);
       color: var(--fail);
     }
-    .defect-modal-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 90;
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 18px;
-      background: rgba(15, 23, 42, 0.48);
-    }
-    .defect-modal-backdrop.is-open { display: flex; }
-    .defect-modal {
-      width: min(640px, 100%);
-      max-height: min(86vh, 760px);
-      overflow: auto;
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      background: var(--panel);
-      box-shadow: 0 26px 78px rgba(15, 23, 42, 0.24);
-      padding: 18px;
-    }
-    .defect-modal h3 { margin: 0 0 6px; font-size: 18px; }
-    .defect-modal p { margin: 0 0 14px; color: var(--muted); font-size: 13px; }
-    .defect-form-grid { display: grid; gap: 12px; }
-    .defect-field { display: grid; gap: 6px; }
-    .defect-field span { color: #344054; font-size: 12px; font-weight: 700; }
-    .defect-field input, .defect-field select {
-      width: 100%;
-      min-height: 38px;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 8px 10px;
-      font: inherit;
-      color: var(--text);
-      background: #fff;
-    }
-    .defect-modal-actions {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: flex-end;
-      gap: 8px;
-      margin-top: 14px;
-    }
-    .defect-modal-actions button {
-      min-height: 34px;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: var(--panel-soft);
-      font: inherit;
-      font-size: 13px;
-      font-weight: 700;
-      cursor: pointer;
-      padding: 7px 12px;
-    }
-    .defect-modal-actions .primary {
-      border-color: rgba(180, 35, 24, 0.28);
-      background: var(--fail-soft);
-      color: var(--fail);
-    }
-    .defect-modal-status {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: var(--panel-soft);
-      color: #344054;
-      font-size: 13px;
-    }
-    .defect-modal-status.error { background: var(--fail-soft); color: var(--fail); }
-    .defect-modal-status.success { background: var(--pass-soft); color: var(--pass); }
+    ${reportDefectRuntimeCss().replace(/^<style[^>]*>|<\/style>$/g, '')}
     .empty-state {
       color: var(--muted);
       background: var(--panel-soft);
@@ -7847,7 +8105,8 @@ const server = http.createServer(async (req, res) => {
       if (!full || !existsSync(full)) {
         return json(req, res, 404, { error: `测试用例 ${type.toUpperCase()} 文件不存在` })
       }
-      const content = await readFile(full, 'utf8')
+      const rawContent = await readFile(full, 'utf8')
+      const content = type === 'html' ? injectReportDefectRuntime(rawContent) : rawContent
       res.writeHead(200, {
         ...corsHeaders(req),
         'Content-Type': type === 'md' ? 'text/markdown; charset=utf-8' : 'text/html; charset=utf-8',
