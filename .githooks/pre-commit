@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+protected_files_regex='^(server/index\.mjs|config/xmind-style-profile\.json|config/mindmap-output-rules\.md|config/testcase-risk-rules\.md|\.githooks/pre-commit)$'
+mindmap_rule_files_regex='^(server/index\.mjs|config/xmind-style-profile\.json|config/mindmap-output-rules\.md)$'
+wrong_mindmap_regex='后台配置 / 前端交互 / 服务端逻辑|服务端逻辑 / 参数与数据|参数与数据 / 跨模块联动|一级分组固定按后台配置|一级节点固定使用：后台配置|脑图版 Markdown 一级分层必须固定'
+
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+protected_changed="$(printf '%s\n' "$staged_files" | grep -E "$protected_files_regex" || true)"
+mindmap_rule_changed="$(printf '%s\n' "$staged_files" | grep -E "$mindmap_rule_files_regex" || true)"
+
+if [ -n "$protected_changed" ]; then
+  invalid_hits=""
+  if [ -n "$mindmap_rule_changed" ]; then
+    invalid_hits="$(git diff --cached --unified=0 -- $mindmap_rule_changed | grep -E '^\+' | grep -Ev '^\+\+\+' | grep -E "$wrong_mindmap_regex" || true)"
+  fi
+  if [ -n "$invalid_hits" ]; then
+    cat >&2 <<'MSG'
+
+[pre-commit] 拦截：检测到历史脑图规则可能被错误改回固定五层。
+
+禁止重新引入：
+- 后台配置 / 前端交互 / 服务端逻辑 / 参数与数据 / 跨模块联动
+- “一级分组固定按后台配置”等固定五层描述
+
+正确规则在 config/mindmap-output-rules.md：
+- 需求背景 / 后台 / 前端 / 后端 / 供应链 / 风险与待确认
+- 脑图版是测试点脑图，不是正式用例表
+- 不输出 TC/FE/BE/E2E 编号节点
+
+请先修正 staged diff，再重新提交。
+MSG
+    exit 1
+  fi
+
+  if [ "${ALLOW_CORE_RULE_CHANGE:-}" != "1" ]; then
+    cat >&2 <<MSG
+
+[pre-commit] 拦截：本次提交修改了核心生成/脑图/风险规则文件，需要先同步确认。
+
+变更文件：
+$protected_changed
+
+处理方式：
+1. 先把 diff 和影响范围同步给用户确认。
+2. 确认后执行：
+   ALLOW_CORE_RULE_CHANGE=1 git commit ...
+
+也可以用 git diff --cached 查看本次规则变更。
+MSG
+    exit 1
+  fi
+fi
+
+exit 0
