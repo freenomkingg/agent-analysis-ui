@@ -3637,6 +3637,9 @@ const knowledgeBase = createKnowledgeBaseService({
 const OBSIDIAN_TESTCASE_DIR = path.resolve(
   process.env.OBSIDIAN_TESTCASE_DIR || '/Users/wangchengjun/Desktop/obsidian/测试用例'
 )
+const TESTCASE_MINDMAP_DIR = path.resolve(
+  process.env.TESTCASE_MINDMAP_DIR || '/Users/wangchengjun/Desktop/beifen/测试用例'
+)
 const XMD_STYLE_PROFILE_PATH = path.resolve(
   process.env.XMD_STYLE_PROFILE_PATH || path.join(PROJECT_ROOT, 'config', 'xmind-style-profile.json')
 )
@@ -6210,26 +6213,45 @@ function isGeneratedTestcaseArtifactName(name) {
   return /^testcase_\d{8}_.+\.(html|md)$/i.test(String(name || ''))
 }
 
+function isGeneratedMindmapMarkdownName(name) {
+  return /^testcase_\d{8}_.+-脑图版\.md$/i.test(String(name || ''))
+}
+
 async function publishGeneratedTestcaseArtifacts(workDir, payload) {
   const names = await readdir(workDir).catch(() => [])
   const artifacts = names.filter(isGeneratedTestcaseArtifactName)
-  const hasHtml = artifacts.some((name) => /\.html$/i.test(name))
-  const hasMd = artifacts.some((name) => /\.md$/i.test(name))
-  if (!hasHtml || !hasMd) {
-    throw new Error(`测试用例产物不完整：临时目录 ${workDir} 未找到 testcase_YYYYMMDD_*.html 和 testcase_YYYYMMDD_*.md`)
+  const htmlArtifacts = artifacts.filter((name) => /\.html$/i.test(name))
+  const markdownArtifacts = artifacts.filter((name) => /\.md$/i.test(name) && !isGeneratedMindmapMarkdownName(name))
+  const mindmapArtifacts = artifacts.filter(isGeneratedMindmapMarkdownName)
+  if (!htmlArtifacts.length || !markdownArtifacts.length || !mindmapArtifacts.length) {
+    throw new Error(`测试用例产物不完整：临时目录 ${workDir} 需要同时生成 testcase_YYYYMMDD_*.html、testcase_YYYYMMDD_*.md 和 testcase_YYYYMMDD_*-脑图版.md`)
   }
   await mkdir(OBSIDIAN_TESTCASE_DIR, { recursive: true })
-  for (const name of artifacts) {
+  await mkdir(TESTCASE_MINDMAP_DIR, { recursive: true })
+  const obsidianArtifacts = [...htmlArtifacts, ...markdownArtifacts]
+  for (const name of obsidianArtifacts) {
     await copyFile(path.join(workDir, name), path.join(OBSIDIAN_TESTCASE_DIR, name))
   }
-  const analysis = String(payload?.analysis || '').split(workDir).join(OBSIDIAN_TESTCASE_DIR)
+  for (const name of mindmapArtifacts) {
+    await copyFile(path.join(workDir, name), path.join(TESTCASE_MINDMAP_DIR, name))
+  }
+  const generatedFiles = [
+    ...obsidianArtifacts.map((name) => path.join(OBSIDIAN_TESTCASE_DIR, name)),
+    ...mindmapArtifacts.map((name) => path.join(TESTCASE_MINDMAP_DIR, name))
+  ]
+  const analysis = [
+    String(payload?.analysis || '').split(workDir).join(OBSIDIAN_TESTCASE_DIR),
+    '',
+    '## 实际发布文件',
+    ...generatedFiles.map((file) => `- [${path.basename(file)}](file://${file})`)
+  ].join('\n')
   return {
     ...payload,
     analysis,
     meta: {
       ...(payload?.meta && typeof payload.meta === 'object' ? payload.meta : {}),
-      message: `测试用例生成完成，已写入 ${OBSIDIAN_TESTCASE_DIR}`,
-      generatedFiles: artifacts.map((name) => path.join(OBSIDIAN_TESTCASE_DIR, name))
+      message: `测试用例生成完成，HTML/Markdown 已写入 ${OBSIDIAN_TESTCASE_DIR}，脑图版 Markdown 已写入 ${TESTCASE_MINDMAP_DIR}`,
+      generatedFiles
     }
   }
 }
@@ -6802,10 +6824,12 @@ ${OBSIDIAN_TESTCASE_DIR}
 固定产物：
 1. 完整测试用例 HTML：testcase_YYYYMMDD_{需求简称}.html
 2. 完整测试用例 Markdown：testcase_YYYYMMDD_{需求简称}.md
+3. 脑图版 Markdown：testcase_YYYYMMDD_{需求简称}-脑图版.md
 
 执行要求：
 - 若输出目录不存在，先创建该目录。
-- 只生成上述 2 个文件，不生成 XML，不生成冒烟单独 HTML，不生成其它临时说明文件。
+- 只生成上述 3 个文件，不生成 XML，不生成冒烟单独 HTML，不生成其它临时说明文件。
+- 完整测试用例 HTML 和完整测试用例 Markdown 最终发布到 ${OBSIDIAN_TESTCASE_DIR}；脑图版 Markdown 最终发布到 ${TESTCASE_MINDMAP_DIR}。当前运行可能先写入临时目录，文件名必须保持上述格式，发布器会自动分发。
 - HTML 必须是单文件、自包含、可离线打开；排版风格参考 /Users/wangchengjun/Desktop/obsidian/测试用例/testcase_20260513.html，可使用页头、概览卡片、筛选工具、模块分区、用例卡片或列表，但用例内容要易读。
 - HTML 模板样式必须固定为当前工作台表格模板，不允许每次重新设计版式：顶部信息区 + 指标卡 + 筛选工具条 + 用例明细表格；可以调整颜色变量和内容数量，但禁止改变主结构、表格列顺序和基础交互方式。
 - HTML 明细表格严禁展示低信息密度辅助列：用例类型、覆盖层、冒烟/冒烟标记；这些字段只可用于筛选、分区、标签或 Markdown 明细，不要作为表格列，也不要保留空白占位列。
@@ -6813,10 +6837,12 @@ ${OBSIDIAN_TESTCASE_DIR}
 - HTML 的「操作步骤」列必须显著放宽，建议占表格宽度 30%-36% 或 min-width: 360px；前置条件/测试数据等短列适当压缩；单元格允许正常换行，避免步骤内容被挤成逐字竖排。
 - HTML 明细表格容器只能负责横向滚动：\`.table-wrap\` 必须使用 \`overflow-x: auto; overflow-y: visible; max-height: none;\`，禁止设置固定高度、限制高度的 \`max-height\`、\`overflow: auto\` 或 \`overflow-y: auto/scroll\`；纵向阅读必须使用整张网页滚动到底部，不要在表格区域生成独立纵向滚动条。
 - HTML 用例明细表头禁止使用 \`position: sticky\`、\`top\` 或悬浮定位；\`th\` 必须是普通表头，避免表头遮挡首行用例内容。
-- Markdown 用于 XMind 直接导入，必须使用层级标题、分点列表和缩进表达；不要把用例主体写成表格。
-- Markdown 必须优先写成“脑图友好”结构，而不是纯文档结构：主干节点保持短标题，关键步骤展开成子节点，其余细节压缩到末级节点或尾部章节。
+- 完整测试用例 Markdown 用于 Obsidian/归档/人工查看，必须保持与 HTML 同等用例细度和字段完整度。
+- 脑图版 Markdown 用于 XMind 直接导入，必须使用层级标题、分点列表和缩进表达；不要把用例主体写成表格。
+- 脑图版 Markdown 必须优先写成“脑图友好”结构，而不是纯文档结构：主干节点保持短标题，关键步骤展开成子节点，其余细节压缩到末级节点或尾部章节。
 - 这次只允许调整“风格/层级组织”，不允许降低原有测试用例细度：不要减少用例数量，不要合并原本独立的步骤/预期/字段，不要把详细断言压缩成摘要。
-- Markdown 主体默认按“业务模块/专题 -> 场景/规则 -> TC -> 字段节点”组织；若技术/PRD 天然按“需求背景 / 前台 / 后台 / 接口 / 埋点”更稳定，应继承该业务结构，不要强行改写成测试分类。
+- 脑图版 Markdown 主体默认按“业务模块/专题 -> 场景/规则 -> 测试点/分支条件 -> 检查点”组织；若技术/PRD 天然按“需求背景 / 前台 / 后台 / 接口 / 埋点”更稳定，应继承该业务结构，不要强行改写成测试分类。
+- 脑图版 Markdown 严禁输出 FE_001、BE_001、E2E_001、TC_001 等用例编号节点；完整 Markdown 可以保留用例 ID。
 - TC 节点标题尽量采用短句命名，推荐“TC-001 标题”；避免把长段前置条件或完整断言句直接写进高层标题。
 - 操作步骤与预期结果保持原有细度，默认逐条展开；风格调整只改变挂载位置与标题样式，不改变断言密度。
 - 冒烟标记、覆盖层、后置清理、备注等辅助信息不要挤占主干层级，优先内联短写或沉到底部“补充说明/执行前补充项/假设说明”。
@@ -6828,16 +6854,18 @@ ${OBSIDIAN_TESTCASE_DIR}
 - 覆盖维度至少检查：主流程、异常流程、边界值/等价类、状态流转、接口契约、数据一致性、回归场景。
 - 命中高风险关键词或链路时必须补充专项用例：幂等、并发、异步/回调、上下游联动、批量/导入导出、支付/库存/余额、消息通知、配置开关、定时任务、隐私脱敏、精度/舍入/累计误差、时间单位与时区。
 - 用例 ID 在完整文档内连续且稳定；HTML 与 Markdown 的 ID、标题、步骤、预期结果必须一致。
-- 文档内容必须包含内部 skill 要求的前端用例、后端用例、冒烟聚合三部分；在本 UI 中将三部分合并写入上述 HTML 与 Markdown 两个文件。
+- 文档内容必须包含内部 skill 要求的前端用例、后端用例、冒烟聚合三部分；在本 UI 中将三部分合并写入上述 HTML、完整 Markdown 和脑图版 Markdown 三个文件。
 - 若材料有缺口但不阻塞，写入“假设说明”和受影响用例备注；若完全无法识别核心业务流程，则不要强行生成文件，在 analysis 中说明缺口。
 
 响应格式：
 完成文件写入后，必须严格只输出一个 JSON 对象，不要 Markdown 围栏，不要其它文字。格式：
-{"analysis":"已生成测试用例文件。\\n\\n## 生成文件\\n- [HTML](file://${OBSIDIAN_TESTCASE_DIR}/实际文件名.html)\\n- [Markdown](file://${OBSIDIAN_TESTCASE_DIR}/实际文件名.md)\\n\\n补充说明：...","sql":[]}
+{"analysis":"已生成测试用例文件。\\n\\n## 生成文件\\n- [HTML](file://${OBSIDIAN_TESTCASE_DIR}/实际文件名.html)\\n- [Markdown](file://${OBSIDIAN_TESTCASE_DIR}/实际文件名.md)\\n- [脑图版 Markdown](file://${TESTCASE_MINDMAP_DIR}/实际文件名-脑图版.md)\\n\\n补充说明：...","sql":[]}
 若无法生成文件，也严格输出 {"analysis":"无法生成：...","sql":[]}。`
 
 function buildTestcaseGenerateSystem(outputDir = OBSIDIAN_TESTCASE_DIR) {
-  return TESTCASE_GENERATE_SYSTEM.split(OBSIDIAN_TESTCASE_DIR).join(outputDir)
+  return TESTCASE_GENERATE_SYSTEM
+    .split(OBSIDIAN_TESTCASE_DIR).join(outputDir)
+    .split(TESTCASE_MINDMAP_DIR).join(outputDir)
 }
 
 const TESTCASE_EXECUTE_REPORT_TEMPLATE_GUIDE = `
