@@ -3643,6 +3643,9 @@ const TESTCASE_MINDMAP_DIR = path.resolve(
 const XMD_STYLE_PROFILE_PATH = path.resolve(
   process.env.XMD_STYLE_PROFILE_PATH || path.join(PROJECT_ROOT, 'config', 'xmind-style-profile.json')
 )
+const MINDMAP_OUTPUT_RULES_PATH = path.resolve(
+  process.env.MINDMAP_OUTPUT_RULES_PATH || path.join(PROJECT_ROOT, 'config', 'mindmap-output-rules.md')
+)
 const REPORT_DEFECT_RULES_PATH = path.resolve(
   process.env.REPORT_DEFECT_RULES_PATH || path.join(PROJECT_ROOT, 'config', 'report-defect-rules.json')
 )
@@ -3667,6 +3670,17 @@ function loadAutocaseSkillText() {
 }
 
 const AUTOCASE_SKILL_TEXT = loadAutocaseSkillText()
+
+function loadMindmapOutputRulesText() {
+  try {
+    if (!existsSync(MINDMAP_OUTPUT_RULES_PATH)) return ''
+    return readFileSync(MINDMAP_OUTPUT_RULES_PATH, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+const MINDMAP_OUTPUT_RULES_TEXT = loadMindmapOutputRulesText()
 
 function loadTestcaseRiskRulesText() {
   try {
@@ -3709,7 +3723,7 @@ function loadXmindStyleProfile() {
 
 function buildXmindStylePrompt(profile) {
   if (!profile) {
-    return '（未读取到 XMind 风格画像；仍需按“短标题主干 + 关键步骤展开 + 其余信息后置”的默认脑图友好写法生成 Markdown。）'
+    return '（未读取到 XMind 风格画像；仍需按历史脑图规则生成：需求背景 + 后台/前端/后端/供应链 + 风险与待确认，短标题主干，参数逐行，测试点按 P0/P1/P2 展开。）'
   }
   const groupingOrder = Array.isArray(profile.groupingOrder) ? profile.groupingOrder.join(' -> ') : 'module -> scene -> priority -> case'
   const topLevelBuckets = Array.isArray(profile.preferredTopLevelBuckets) && profile.preferredTopLevelBuckets.length
@@ -3728,7 +3742,7 @@ function buildXmindStylePrompt(profile) {
     `建议分组顺序：${groupingOrder}`,
     `一级分组优先体现业务模块；若材料天然按专题聚类明显，可直接使用：${topLevelBuckets}`,
     `根节点命名模式：${profile.rootTitlePattern || '{requirement}-测试用例（{caseCount}条）'}`,
-    `TC 节点命名模式：${profile.caseTitlePattern || '{caseId} {title}'}`,
+    `脑图测试点命名模式：${profile.caseTitlePattern || '{title}'}`,
     `步骤展开模式：${profile.stepExpandMode || 'key_only'}；预期展开模式：${profile.expectedExpandMode || 'key_only'}`,
     `辅助字段尽量压缩或后置：${compactFields}`,
     `文档性段落统一沉到底部章节：${tailSections}`,
@@ -6818,6 +6832,12 @@ ${AUTOCASE_SKILL_TEXT || '（未能读取 autocase skill 文件；仍需按 auto
 ${XMD_STYLE_PROMPT}
 </xmind-style-profile>
 
+脑图版 Markdown 必须遵守以下历史规则；若与 XMind 风格画像摘要冲突，以这份规则为准：
+
+<mindmap-output-rules>
+${MINDMAP_OUTPUT_RULES_TEXT || '（未读取到 config/mindmap-output-rules.md；仍需按历史规则生成：需求背景 + 后台/前端/后端/供应链 + 风险与待确认，参数逐行，测试点按 P0/P1/P2 展开。）'}
+</mindmap-output-rules>
+
 固定输出位置：
 ${OBSIDIAN_TESTCASE_DIR}
 
@@ -6841,14 +6861,18 @@ ${OBSIDIAN_TESTCASE_DIR}
 - 脑图版 Markdown 用于 XMind 直接导入，必须使用层级标题、分点列表和缩进表达；不要把用例主体写成表格。
 - 脑图版 Markdown 必须优先写成“脑图友好”结构，而不是纯文档结构：主干节点保持短标题，关键步骤展开成子节点，其余细节压缩到末级节点或尾部章节。
 - 这次只允许调整“风格/层级组织”，不允许降低原有测试用例细度：不要减少用例数量，不要合并原本独立的步骤/预期/字段，不要把详细断言压缩成摘要。
-- 脑图版 Markdown 一级分层必须固定为“后台配置 / 前端交互 / 服务端逻辑 / 参数与数据 / 跨模块联动”；不要按泛化业务主题、测试类型或文档章节直接平铺。
-- 后台配置：管理后台入口、表单、保存、回显、列表、编辑、权限、灰度开关。
-- 前端交互：用户端页面、弹窗、按钮、倒计时、提示文案、跳转、旧端兼容。
-- 服务端逻辑：接口契约、发品匹配、校验、缓存、数据库、并发、幂等、上下游联动。
-- 参数与数据：字段枚举、入参出参、空值/null/不传、边界值、默认值、测试数据、回显字段、兼容字段。
+- 脑图版 Markdown 是“测试点脑图”，不是正式用例表；必须按历史 \`mindmap-output-rules.md\` 风格生成：顶部精简、参数逐行、测试点展开、复合规则按条件分支拆开。
+- 脑图版 Markdown 固定骨架优先为：\`需求背景\`、\`后台\`、\`前端\`、\`后端\`、\`供应链\`、\`风险与待确认\`；\`供应链\` 只有资料明确出现供应、履约、结算、库存、售后费用等内容时才输出，没有明确内容时不要生成空节点。
+- \`后台\`、\`前端\`、\`后端\` 下二级是大功能模块，三级是小功能点，小功能点后用一句话写业务规则；四级只放条件分支、明确接口、对应参数、展开后的测试点、必要截图。
+- 复合规则必须拆成“条件维度 -> 状态/分支”节点，再接测试点；接口和参数仍放在功能点下，不要把接口混进条件分支里。
+- 找不到明确接口名时，不写接口节点，也不写参数节点；相关缺口放到末尾“风险与待确认”。
+- 参数只写新增或改动内容，必须展开成子节点，一个参数一行，不要把多个参数写在同一行。
+- 测试点必须展开为 \`测试点 -> P0/P1/P2\`，不要压缩在同一行。
+- 脑图版 Markdown 不输出 \`模块/场景\`、\`优先级\`、\`用例类型\`、\`冒烟标记\`、\`覆盖层\`、\`前置条件\`、\`测试数据\`、\`操作步骤\`、\`预期结果\`、\`后置清理\`、\`备注\` 这些正式字段名；这些字段只保留在完整 Markdown/HTML。
+- 脑图版 Markdown 不输出证据标签、技术补充分组、背景代码信息节点，也不输出大段 \`改动类型\`、\`位置/入口\`、\`业务规则\` 分组；业务规则直接写在小功能点后的一句话里。
 - 脑图版 Markdown 严禁输出 FE_001、BE_001、E2E_001、TC_001 等用例编号节点；完整 Markdown 可以保留用例 ID。
 - 脑图版 Markdown 禁止输出内容为空的章节或节点；如果“假设说明”“执行前补充项”“补充说明”等尾部章节没有任何有效内容，整节必须省略，不要保留空标题。
-- TC 节点标题尽量采用短句命名，推荐“TC-001 标题”；避免把长段前置条件或完整断言句直接写进高层标题。
+- 脑图节点标题尽量采用短句命名，避免把长段前置条件或完整断言句直接写进高层标题。
 - 操作步骤与预期结果保持原有细度，默认逐条展开；风格调整只改变挂载位置与标题样式，不改变断言密度。
 - 冒烟标记、覆盖层、后置清理、备注等辅助信息不要挤占主干层级，优先内联短写或沉到底部“补充说明/执行前补充项/假设说明”。
 - 读取技术文档、接口文档、技术方案时，不要只把链接放进“文档信息”；必须把关键接口、实现细节、配置项、状态流转、依赖服务、埋点要求拆进对应业务节点和测试用例。
