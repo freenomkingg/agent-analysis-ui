@@ -13,6 +13,7 @@
     "build": "vite build",
     "bench:kb": "node scripts/benchmark-knowledge-base.mjs",
     "test:sharding": "node scripts/test-sharding-router.mjs",
+    "verify:testcase-risk-gates": "node scripts/verify-testcase-risk-gates.mjs",
     "extract:xmind-style": "node scripts/extract-xmind-style-profile.mjs",
     "preview": "vite preview"
   },

@@ -44,6 +44,17 @@ import {
 } from './db.mjs'
 import { createKnowledgeBaseService } from './knowledge-base.mjs'
 import { routeSqlBlocks } from './sharding-router.mjs'
+import {
+  TESTCASE_CHAIN_RISK_PATTERNS,
+  buildRiskSupplementalCases,
+  buildTestcaseGenerationRiskContext,
+  enforceCrossSystemOutcome,
+  generatedRiskCoverageFailures,
+  generationGateRiskPatterns,
+  isCrossServiceTestText,
+  specializedTestcaseRiskBoost,
+  testcaseChainRequiredCases
+} from './testcase-risk-gates.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -389,6 +400,7 @@ function riskTokenOverlapScore(queryTokens, patternTokens) {
 }
 
 const DEFAULT_MARKETING_RISK_PATTERNS = [
+  ...TESTCASE_CHAIN_RISK_PATTERNS,
   {
     pattern_key: 'new_old_config_compat',
     pattern_name: '新老配置/老数据兼容',
@@ -671,6 +683,8 @@ function riskPatternKeywords(pattern) {
 
 function riskRequiredCases(pattern) {
   const focus = String(pattern.test_focus || '')
+  const chainCases = testcaseChainRequiredCases(pattern.pattern_key)
+  if (chainCases) return chainCases
   const byPattern = {
     new_old_config_compat: ['老数据/老活动单独在线', '新老数据同时命中', '编辑老数据保存且不丢旧字段', '请求缺少新字段或开关为空时兜底'],
     client_param_compat: ['关键参数缺失/null/空字符串', '旧端版本或 H5 容器取参失败', '短链拼接 ?/& 兼容', '品牌/商户/门店兜底'],
@@ -909,7 +923,7 @@ async function assessTestRisk(body = {}) {
       )
         ? 0.12
         : 0
-      const score = Math.min(1, overlap.score * 0.78 + exactBoost + marketingBoost)
+      const score = Math.min(1, overlap.score * 0.78 + exactBoost + marketingBoost + specializedTestcaseRiskBoost(pattern.pattern_key, inputText))
       return {
         pattern,
         score,
@@ -4319,8 +4333,8 @@ function extractSelectedMarkdownFromQuestion(question) {
 function splitMarkdownTestCases(markdown) {
   const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n')
   const cases = []
-  const caseIdRe = /\b(?:TC|E2E)[_-](?:[A-Za-z0-9]+[_-])?\d+\b/i
-  const headingRe = /^(#{2,6})\s+((?:TC|E2E)[_-](?:[A-Za-z0-9]+[_-])?\d+[^\n]*)\s*$/i
+  const caseIdRe = /\b(?:TC|E2E|FE|BE|API|UI|ADMIN|WEB|H5|APP|SQL|SQ)[_-][A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*\b/i
+  const headingRe = /^(#{2,6})\s+((?:TC|E2E|FE|BE|API|UI|ADMIN|WEB|H5|APP|SQL|SQ)[_-][A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*[^\n]*)\s*$/i
   let current = null
   let moduleStack = []
   for (const line of lines) {
@@ -4390,7 +4404,7 @@ function parseCaseAgentResult(testcase, payload, rawText) {
         suggestion: compactOneLine(x?.suggestion || x?.fix || '', 600)
       }))
     : []
-  return {
+  return enforceCrossSystemOutcome({
     id: testcase.id,
     title: compactOneLine(source.title || testcase.title, 180),
     module: compactOneLine(source.module || testcase.module, 120),
@@ -4402,9 +4416,10 @@ function parseCaseAgentResult(testcase, payload, rawText) {
       source.note || source.remark || (parsedOk ? '' : '单条执行未返回合法 JSON，需人工复核该用例。'),
       500
     ),
+    requiresCrossSystemEvidence: testcase.requiresCrossSystemEvidence === true,
     issues,
     raw: rawText
-  }
+  })
 }
 
 function normalizeExecutionRiskLevel(value, status = '') {
@@ -4435,6 +4450,7 @@ function testcaseCaseExecutionPrompt({ testcase, selected, userQuestion, context
     '',
     '执行要求：',
     '- 只针对本条用例确认代码、配置、接口契约或可运行命令是否支撑预期。',
+    '- 跨服务用例必须同时检查生产端和消费端，核对原始字段/单位、DTO/消息契约、换算/取整、阈值和枚举过滤；只有双端或真实端到端证据才能标记 pass。',
     '- 可运行局部只读检查、构建、lint、单测；不要修改业务代码，不要执行破坏性命令。',
     '- 若依赖账号、外部环境、数据库写权限或真实设备导致不能真实执行，标记 blocked 或 skip，并给出人工补测步骤。',
     '- 风险分级必须区分：确认代码/接口/配置存在问题或断言失败时标为“高风险”；信息不足、账号/环境/外部服务不可用、当前仓库无法闭环验证、只是疑似或可能影响时标为“可能存在的风险”，不要当成真实缺陷。',
@@ -4479,6 +4495,7 @@ function testcaseBatchExecutionPrompt({ batch, selected, userQuestion, contextSu
     '',
     '执行要求：',
     '- 逐条判断每条用例是否被当前仓库代码、配置、接口契约或可运行命令支撑。',
+    '- 跨服务用例必须同时检查生产端和消费端，核对原始字段/单位、DTO/消息契约、换算/取整、阈值和枚举过滤；只有双端或真实端到端证据才能标记 pass。',
     '- 可运行局部只读检查、构建、lint、单测；不要修改业务代码，不要执行破坏性命令。',
     '- 若依赖账号、外部环境、数据库写权限或真实设备导致不能真实执行，标记 blocked 或 skip，并给出人工补测步骤。',
     '- 风险分级必须区分：确认代码/接口/配置存在问题或断言失败时标为“高风险”；信息不足、账号/环境/外部服务不可用、当前仓库无法闭环验证、只是疑似或可能影响时标为“可能存在的风险”，不要当成真实缺陷。',
@@ -5570,12 +5587,24 @@ async function runParallelTestcaseExecute({ provider, app, branch, question, cwd
   if (!selected.content) {
     return { analysis: '无法生成测试执行报告：未从请求中解析到 Markdown 原文。', sql: [], meta: { mode: provider, provider } }
   }
-  const cases = splitMarkdownTestCases(selected.content)
-  if (!cases.length) {
+  const extractedCases = splitMarkdownTestCases(selected.content)
+  if (!extractedCases.length) {
     return { analysis: '无法生成测试执行报告：未识别到 TC-001、TC_001 或 E2E_001 格式的测试用例标题。', sql: [], meta: { mode: provider, provider } }
   }
   const userQuestion = String(question || '').split('### 用户说明')[1]?.trim() || ''
   const contextSummary = buildBranchContextSummary(branchAppContexts)
+  let testRisk = null
+  try {
+    testRisk = await assessTestRisk({ question: userQuestion, testcaseMarkdown: selected.content, app, branchAppContexts })
+  } catch (e) {
+    testRisk = { summary: { level: 'medium', conclusion: `执行前风险体检失败：${e instanceof Error ? e.message : String(e)}`, canContinue: true }, patterns: [], gaps: [] }
+  }
+  const annotatedCases = extractedCases.map((testcase) => ({
+    ...testcase,
+    requiresCrossSystemEvidence: isCrossServiceTestText(`${testcase.title}\n${testcase.module}\n${testcase.markdown}`)
+  }))
+  const cases = [...annotatedCases, ...buildRiskSupplementalCases(annotatedCases, testRisk, Number(process.env.TESTCASE_EXECUTE_RISK_SUPPLEMENT_LIMIT || 8))]
+    .map((testcase, index) => ({ ...testcase, order: index + 1 }))
   const batchSize = Math.min(10, Math.max(1, Number(process.env.TESTCASE_EXECUTE_BATCH_SIZE || 6)))
   const batches = splitIntoChunks(cases, batchSize)
   const concurrency = Math.min(4, Math.max(1, Number(process.env.TESTCASE_EXECUTE_CONCURRENCY || 3)))
@@ -5623,35 +5652,6 @@ async function runParallelTestcaseExecute({ provider, app, branch, question, cwd
     completedCases,
     message: '批次执行完成，正在汇总报告…'
   })
-  let testRisk = null
-  try {
-    testRisk = await assessTestRisk({
-      question: userQuestion,
-      testcaseMarkdown: selected.content,
-      app,
-      branchAppContexts
-    })
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e)
-    testRisk = {
-      summary: {
-        level: 'medium',
-        conclusion: `历史风险体检失败：${msg}`,
-        canContinue: true
-      },
-      patterns: [],
-      gaps: [
-        {
-          title: '历史缺陷覆盖未校验',
-          severity: 'medium',
-          suggestion: '本次执行报告已生成，但上线前建议重试风险体检。',
-          source: 'test-risk'
-        }
-      ],
-      confirmItems: [],
-      meta: { sources: [], defectSampleCount: 0 }
-    }
-  }
   await mkdir(OBSIDIAN_TESTCASE_DIR, { recursive: true })
   const reportName = `testcase_execute_report_${testcaseReportStamp()}_${safeReportSlug(selected.fileName)}.html`
   const reportPath = path.join(OBSIDIAN_TESTCASE_DIR, reportName)
@@ -6231,7 +6231,7 @@ function isGeneratedMindmapMarkdownName(name) {
   return /^testcase_\d{8}_.+-脑图版\.md$/i.test(String(name || ''))
 }
 
-async function publishGeneratedTestcaseArtifacts(workDir, payload) {
+async function publishGeneratedTestcaseArtifacts(workDir, payload, { testRisk = null } = {}) {
   const names = await readdir(workDir).catch(() => [])
   const artifacts = names.filter(isGeneratedTestcaseArtifactName)
   const htmlArtifacts = artifacts.filter((name) => /\.html$/i.test(name))
@@ -6240,6 +6240,16 @@ async function publishGeneratedTestcaseArtifacts(workDir, payload) {
   if (!htmlArtifacts.length || !markdownArtifacts.length || !mindmapArtifacts.length) {
     throw new Error(`测试用例产物不完整：临时目录 ${workDir} 需要同时生成 testcase_YYYYMMDD_*.html、testcase_YYYYMMDD_*.md 和 testcase_YYYYMMDD_*-脑图版.md`)
   }
+  const riskArtifacts = []
+  for (const name of [...htmlArtifacts, ...markdownArtifacts]) {
+    riskArtifacts.push({
+      name,
+      type: name.endsWith('.html') ? 'html' : 'markdown',
+      text: await readFile(path.join(workDir, name), 'utf8')
+    })
+  }
+  const riskFailures = generatedRiskCoverageFailures(riskArtifacts, testRisk)
+  if (riskFailures.length) throw new Error(`测试用例生成期风险门禁未通过：${riskFailures.join('；')}`)
   await mkdir(OBSIDIAN_TESTCASE_DIR, { recursive: true })
   await mkdir(TESTCASE_MINDMAP_DIR, { recursive: true })
   const obsidianArtifacts = [...htmlArtifacts, ...markdownArtifacts]
@@ -6536,7 +6546,8 @@ function branchForSingleAppContext(ctx) {
   return ctx?.backendBranch || ctx?.frontendBranch || 'master'
 }
 
-async function resolveAgentWorkspaceContext({ useAppContext, app, branch, branchAppContexts }) {
+async function resolveAgentWorkspaceContext({ useAppContext, app, branch, branchAppContexts, crossServiceText = '' }) {
+  const crossService = isCrossServiceTestText(crossServiceText)
   if (branchAppContexts.length === 1) {
     const ctx = branchAppContexts[0]
     const cwd = resolveAppDir(ctx.app)
@@ -6546,11 +6557,11 @@ async function resolveAgentWorkspaceContext({ useAppContext, app, branch, branch
     if (!co.ok) return { ok: false, error: `${ctx.app}: ${co.error}` }
     return {
       ok: true,
-      cwd,
+      cwd: crossService ? WORKSPACE_ROOT : cwd,
       co: { ...co, app: ctx.app },
       agentApp: ctx.app,
       agentBranch: branchName,
-      branchAppContexts: []
+      branchAppContexts: crossService ? [ctx] : []
     }
   }
 
@@ -6574,11 +6585,11 @@ async function resolveAgentWorkspaceContext({ useAppContext, app, branch, branch
     if (!co.ok) return { ok: false, error: co.error }
     return {
       ok: true,
-      cwd,
+      cwd: crossService ? WORKSPACE_ROOT : cwd,
       co,
       agentApp: app,
       agentBranch: branch,
-      branchAppContexts: []
+      branchAppContexts: crossService ? [{ app, backendBranch: branch, frontendBranch: '' }] : []
     }
   }
 
@@ -6891,10 +6902,11 @@ ${OBSIDIAN_TESTCASE_DIR}
 {"analysis":"已生成测试用例文件。\\n\\n## 生成文件\\n- [HTML](file://${OBSIDIAN_TESTCASE_DIR}/实际文件名.html)\\n- [Markdown](file://${OBSIDIAN_TESTCASE_DIR}/实际文件名.md)\\n- [脑图版 Markdown](file://${TESTCASE_MINDMAP_DIR}/实际文件名-脑图版.md)\\n\\n补充说明：...","sql":[]}
 若无法生成文件，也严格输出 {"analysis":"无法生成：...","sql":[]}。`
 
-function buildTestcaseGenerateSystem(outputDir = OBSIDIAN_TESTCASE_DIR) {
-  return TESTCASE_GENERATE_SYSTEM
+function buildTestcaseGenerateSystem(outputDir = OBSIDIAN_TESTCASE_DIR, generationRiskContext = '') {
+  const base = TESTCASE_GENERATE_SYSTEM
     .split(OBSIDIAN_TESTCASE_DIR).join(outputDir)
     .split(TESTCASE_MINDMAP_DIR).join(outputDir)
+  return generationRiskContext ? `${base}\n\n${generationRiskContext}` : base
 }
 
 const TESTCASE_EXECUTE_REPORT_TEMPLATE_GUIDE = `
@@ -8890,7 +8902,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!userQuestion) return json(req, res, 400, { error: 'question 不能为空' })
 
-      const ws = await resolveAgentWorkspaceContext({ useAppContext, app, branch, branchAppContexts })
+      const ws = await resolveAgentWorkspaceContext({ useAppContext, app, branch, branchAppContexts, crossServiceText: userQuestion })
       if (!ws.ok) return json(req, res, 409, { error: ws.error })
       const { cwd, co, agentApp, agentBranch } = ws
       const effectiveBranchAppContexts = ws.branchAppContexts
@@ -8979,13 +8991,20 @@ const server = http.createServer(async (req, res) => {
         return json(req, res, 400, { error: msg })
       }
 
-      const ws = await resolveAgentWorkspaceContext({ useAppContext, app, branch, branchAppContexts })
+      let generationTestRisk = null
+      try {
+        generationTestRisk = await assessTestRisk({ question: agentQuestion, app, branchAppContexts })
+      } catch (e) {
+        console.warn('[agent-analysis-ui] testcase generation preflight risk:', e instanceof Error ? e.message : String(e))
+      }
+      const generationRiskContext = buildTestcaseGenerationRiskContext(generationTestRisk)
+      const ws = await resolveAgentWorkspaceContext({ useAppContext, app, branch, branchAppContexts, crossServiceText: agentQuestion })
       if (!ws.ok) return json(req, res, 409, { error: ws.error })
       const { cwd, co, agentApp, agentBranch } = ws
       const effectiveBranchAppContexts = ws.branchAppContexts
       await mkdir(TESTCASE_GENERATE_WORK_ROOT, { recursive: true })
       const testcaseWorkDir = await mkdtemp(path.join(TESTCASE_GENERATE_WORK_ROOT, `${makeTestcaseGenerateTaskId()}-`))
-      const testcaseGenerateSystem = buildTestcaseGenerateSystem(testcaseWorkDir)
+      const testcaseGenerateSystem = buildTestcaseGenerateSystem(testcaseWorkDir, generationRiskContext)
       const task = createTestcaseGenerateTask({
         stage: 'queued',
         message: '任务已创建，等待生成测试用例…',
@@ -9028,7 +9047,7 @@ const server = http.createServer(async (req, res) => {
             stage: 'publishing',
             message: '正在复制生成文件到测试用例目录…'
           })
-          const out = await publishGeneratedTestcaseArtifacts(testcaseWorkDir, rawOut)
+          const out = await publishGeneratedTestcaseArtifacts(testcaseWorkDir, rawOut, { testRisk: generationTestRisk })
           updateTestcaseGenerateTask(task, {
             status: 'complete',
             stage: 'complete',
