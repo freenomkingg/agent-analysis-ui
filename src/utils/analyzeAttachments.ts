@@ -8,6 +8,11 @@ const ALLOWED = new Set([
   'image/gif',
   'image/webp',
   'application/pdf',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/x-xmind',
   // 扩展名推断，浏览器常为 octet-stream
   'application/x-har',
   'application/x-charles-chls',
@@ -30,6 +35,11 @@ function guessMimeFromName(name: string): string | null {
   if (lower.endsWith('.pcapng')) return 'application/x-pcapng'
   if (lower.endsWith('.pcap') || lower.endsWith('.cap')) return 'application/x-pcap'
   if (lower.endsWith('.pdf')) return 'application/pdf'
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown'
+  if (lower.endsWith('.csv')) return 'text/csv'
+  if (lower.endsWith('.json')) return 'application/json'
+  if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  if (lower.endsWith('.xmind')) return 'application/x-xmind'
   if (lower.endsWith('.png')) return 'image/png'
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
   if (lower.endsWith('.gif')) return 'image/gif'
@@ -41,6 +51,7 @@ function guessMimeFromName(name: string): string | null {
 function effectiveMimeForAnalyze(f: File): string {
   const byName = guessMimeFromName(f.name)
   const declared = (f.type || '').split(';')[0]!.trim().toLowerCase()
+  if (byName && /\.(?:md|markdown|csv|json|xlsx|xmind)$/i.test(f.name)) return byName
   if (byName === 'application/x-har') {
     if (
       !declared ||
@@ -73,7 +84,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 function validateFile(f: File): string | null {
   const mime = effectiveMimeForAnalyze(f)
   if (!ALLOWED.has(mime)) {
-    return `「${f.name}」类型不支持（PDF、图片、HAR、Charles .chls、Fiddler .SAZ、pcap 等）`
+    return `「${f.name}」类型不支持（用例 md/json/csv/xlsx/xmind、PDF、图片、HAR、Charles .chls、Fiddler .SAZ、pcap 等）`
   }
   return null
 }

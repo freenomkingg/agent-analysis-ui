@@ -1,0 +1,56 @@
+{
+  "activeEnv": "sit",
+  "environments": {
+    "sit": {
+      "gateway": "https://sit-lens.leoao.com",
+      "token": "",
+      "headers": {},
+      "placeholders": {
+        "uid": "",
+        "traceId": "manual-{{timestamp}}",
+        "bizKey": "",
+        "outerType": "",
+        "createDate": "",
+        "prevMaxId": "",
+        "finishId": ""
+      }
+    },
+    "uat": {
+      "gateway": "https://uat-lens.leoao.com",
+      "token": "",
+      "headers": {},
+      "placeholders": {}
+    },
+    "pro": {
+      "gateway": "https://lens.leoao.com",
+      "token": "",
+      "headers": {},
+      "placeholders": {}
+    }
+  },
+  "placeholders": {
+    "tableName": "user_task_record"
+  },
+  "protocolPolicy": {
+    "http": {
+      "allowSend": true,
+      "allowLoad": true,
+      "note": "HTTP 接口可在替换真实参数后单次调试和轻量压测。"
+    },
+    "mock": {
+      "allowSend": true,
+      "allowLoad": true,
+      "note": "HTTP mock 入口可调试；压测前确认不会写坏数据。"
+    },
+    "mq": {
+      "allowSend": true,
+      "allowLoad": false,
+      "note": "MQ/内部事件不能用通用 HTTP Runner 直接压测；这里只适合打 HTTP mock/生产入口做单次验证，压测请使用专用 MQ producer 或压测平台。"
+    },
+    "dubbo": {
+      "allowSend": false,
+      "allowLoad": false,
+      "note": "Dubbo/RPC 内部调用不能由浏览器 HTTP Runner 直压；需要 Dubbo 泛化调用、网关桥接或专用压测脚本。"
+    }
+  }
+}

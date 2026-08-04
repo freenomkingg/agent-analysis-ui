@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "测试执行报告直连飞书缺陷的显式映射。命中关键词后自动补齐关联需求和经办人；不要在这里写不确定的默认值。",
+  "description": "测试执行报告直连飞书缺陷的显式映射。命中关键词后自动补齐关联需求和经办人；不要在这里写不确定的默认值。展示层必须名称优先、ID辅助：规则可补 storyName/storyTitle/requirementTitle/ownerName，页面不要只展示裸数字。",
   "rules": [
     {
       "id": "invite-friend-chain",

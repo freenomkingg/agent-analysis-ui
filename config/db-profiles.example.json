@@ -1,0 +1,15 @@
+{
+  "activeProfile": "sit",
+  "profiles": {
+    "sit": {
+      "host": "127.0.0.1",
+      "port": 3306,
+      "user": "readonly_user",
+      "password": "",
+      "database": "",
+      "schemaHints": {
+        "example_table": "example_database"
+      }
+    }
+  }
+}

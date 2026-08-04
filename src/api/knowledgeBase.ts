@@ -37,6 +37,7 @@ export interface KnowledgeIngestResponse {
   path?: string
   filename?: string
   message?: string
+  feishuDocs?: Array<{ url: string; title?: string; ok?: boolean; error?: string }>
   error?: string
 }
 

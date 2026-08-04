@@ -2,12 +2,91 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { routeSqlBlocks } from './sharding-router.mjs'
+
+const execFileAsync = promisify(execFile)
 
 const KB_SYNONYM_NOTE_RE = /(^|[/\\])规范[/\\]知识库同义词与别名\.md$/
 const KB_INGEST_RECORD_HEADING = '## 知识增量记录'
 const KB_INGEST_INBOX_RELPATH = path.join('_待归档', '知识增量收件箱.md')
 const KB_INGEST_ADDRESS_RELPATH = '测试项目沉淀-配置地址映射.md'
+const KB_RAG_INDEX_VERSION = 1
+const KB_RAG_MAX_CHARS = 900
+const KB_RAG_MIN_CHARS = 80
+const KB_RAG_DEFAULT_MIN_SCORE = 0.42
+const KB_RAG_FALLBACK_MIN_SCORE = 0.5
+const KB_GBRAIN_DEFAULT_QUERY_MODE = 'think'
+const KB_GBRAIN_DEFAULT_PRIORITY = 'fallback'
+const KB_GBRAIN_MAX_OUTPUT_CHARS = 12000
+const KB_RAG_GENERIC_TERMS = new Set([
+  '查询',
+  '问题',
+  '怎么',
+  '如何',
+  '处理',
+  '接口',
+  '后台',
+  '活动',
+  '新增',
+  '用户',
+  '配置',
+  '模板',
+  '知识',
+  '识库',
+  '知识库',
+  '优化',
+  '复用',
+  '沉淀',
+  '匹配',
+  '模式',
+  '规则',
+  '流程',
+  '场景',
+  '测试',
+  '数据',
+  '文档',
+  '代码'
+])
+const KB_LOW_VALUE_QUERY_TOKENS = new Set([
+  'id',
+  '怎么',
+  '如何',
+  '查询',
+  '查',
+  '问题',
+  '处理',
+  '什么',
+  '哪个',
+  '哪些',
+  '是否',
+  '配置',
+  '数据',
+  '信息'
+])
+const KB_DOMAIN_ANCHOR_TOKENS = new Set([
+  '门店',
+  '商户',
+  '用户',
+  '会员',
+  '订单',
+  '活动',
+  '乐币',
+  '积分',
+  '权益',
+  '优惠券',
+  '资源位',
+  '模板',
+  '体验卡',
+  '金刚位',
+  '首页头图',
+  'storeid',
+  'userid',
+  'merchantid',
+  'cityid',
+  'activityid'
+])
 
 function safeKnowledgeBaseFilename(name) {
   const base = path.basename(String(name || '').trim() || 'note.md')
@@ -167,6 +246,10 @@ function kbUnique(items) {
   return [...new Set(items.map((x) => String(x || '').trim()).filter(Boolean))]
 }
 
+function kbCompactForCompare(value) {
+  return String(value || '').toLowerCase().replace(/\s+/g, '')
+}
+
 function kbNormalizeTokenText(s) {
   return String(s || '')
     .toLowerCase()
@@ -193,6 +276,18 @@ function kbTokenize(s) {
   return kbUnique(out).filter((token) => token.length >= 2)
 }
 
+function kbExpandQueryIntentText(text) {
+  const raw = String(text || '')
+  const compact = raw.toLowerCase().replace(/\s+/g, '')
+  const extras = []
+  if (/门店/.test(raw) && /\b(?:id|storeid|store_id)\b/i.test(raw)) {
+    extras.push('门店列表 门店查询 门店搜索 门店等级查看 门店候选 门店信息 storeId store_id siteList storeSearchList')
+  } else if (/storeid|store_id/i.test(compact)) {
+    extras.push('门店列表 门店查询 门店搜索 门店等级查看 门店候选 门店信息 storeId store_id siteList storeSearchList')
+  }
+  return extras.length ? `${raw}\n${extras.join('\n')}` : raw
+}
+
 function kbWeightedTokenMap(parts) {
   const map = new Map()
   for (const part of parts) {
@@ -208,15 +303,59 @@ function kbWeightedTokenMap(parts) {
 function kbTokenOverlapScore(queryTokens, noteTokenMap) {
   if (!queryTokens.length || !noteTokenMap?.size) return { score: 0, matchedTerms: [] }
   let hit = 0
+  let total = 0
   const matched = []
   for (const token of queryTokens) {
+    if (KB_LOW_VALUE_QUERY_TOKENS.has(token)) continue
+    const tokenWeight = KB_DOMAIN_ANCHOR_TOKENS.has(token) ? 1.6 : /[a-z0-9]/i.test(token) ? 1.25 : token.length >= 3 ? 1 : 0.45
+    total += tokenWeight
     const weight = noteTokenMap.get(token) || 0
     if (!weight) continue
-    hit += Math.min(3, weight)
+    hit += Math.min(3, weight) * tokenWeight
     matched.push(token)
   }
-  const score = hit / Math.max(queryTokens.length, 1)
+  const score = hit / Math.max(total, 1)
   return { score: Math.min(1, score), matchedTerms: matched.slice(0, 12) }
+}
+
+function kbHasMeaningfulQueryAnchor(tokens) {
+  return tokens.some((token) => {
+    if (KB_LOW_VALUE_QUERY_TOKENS.has(token)) return false
+    if (KB_DOMAIN_ANCHOR_TOKENS.has(token)) return true
+    if (/[a-z0-9]/i.test(token)) return token.length >= 4
+    return token.length >= 3
+  })
+}
+
+function kbStrongMatchedTerms(terms) {
+  return kbUnique(terms).filter((token) => {
+    if (KB_LOW_VALUE_QUERY_TOKENS.has(token)) return false
+    if (KB_DOMAIN_ANCHOR_TOKENS.has(token)) return true
+    if (/[a-z0-9]/i.test(token)) return token.length >= 4
+    return token.length >= 3
+  })
+}
+
+function kbReadableMatchedTerms(terms, max = 10) {
+  const sorted = kbUnique(terms)
+    .filter((term) => {
+      if (KB_LOW_VALUE_QUERY_TOKENS.has(term) || KB_RAG_GENERIC_TERMS.has(term)) return false
+      if (/^(?:https?|www|com|cn|feishu|docx|space|emoji|callout|table|col|tbody|id)$/i.test(term)) return false
+      if (/internal-api-drive-stream/i.test(term)) return false
+      if (KB_DOMAIN_ANCHOR_TOKENS.has(term)) return true
+      if (/[a-z0-9]/i.test(term)) return term.length >= 3
+      return term.length >= 3
+    })
+    .sort((a, b) => b.length - a.length)
+  const selected = []
+  for (const term of sorted) {
+    const compact = kbCompactForCompare(term)
+    if (!compact) continue
+    if (selected.some((used) => kbCompactForCompare(used).includes(compact))) continue
+    selected.push(term)
+    if (selected.length >= max) break
+  }
+  return selected
 }
 
 function kbIsSynonymNote(relPath) {
@@ -316,6 +455,16 @@ function kbLooksLikeAddress(value) {
   )
 }
 
+function kbIsLikelyAttachmentUrl(value, context = '') {
+  const url = String(value || '')
+  const line = String(context || '')
+  return (
+    /!\[[^\]]*]\(/.test(line) ||
+    /internal-api-drive-stream\.feishu\.cn\/space\/api\/box\/stream\/download/i.test(url) ||
+    /\.(?:png|jpe?g|gif|webp|svg|bmp|heic)(?:[?#].*)?$/i.test(url)
+  )
+}
+
 function kbAddressType(value) {
   const v = String(value || '').trim()
   if (/^https?:\/\//i.test(v)) return 'url'
@@ -336,19 +485,19 @@ function kbExtractEnv(text) {
 }
 
 function kbHasAddressIntent(question) {
-  return /地址|链接|入口|页面|后台|配置|url|URL|乐搭|leda|模板|模版|跳转|Apollo|apollo|Redis|redis|接口/.test(
+  return /地址|链接|入口|页面|后台|配置|列表|查询|搜索|候选|url|URL|乐搭|leda|模板|模版|跳转|Apollo|apollo|Redis|redis|接口|siteList|storeSearchList/i.test(
     String(question || '')
   )
 }
 
 function kbAddressPreferredType(question) {
   const q = String(question || '')
-  if (/接口|api|rpc|jsonrpc|service|controller|\/com\.|\/api\/|get[A-Z][A-Za-z0-9_]*|[A-Za-z0-9_.]+\/[A-Za-z0-9_]+/i.test(q)) {
+  if (/地址|链接|url|入口|页面地址|配置地址|乐搭|leda|跳转|列表|查询|搜索|候选|siteList|购买|详情|班级|课包/i.test(q)) return 'url'
+  if (/接口|api|rpc|jsonrpc|service|controller|\/com\.|\/api\/|get[A-Z][A-Za-z0-9_]*/i.test(q)) {
     return 'api'
   }
   if (/\bredis\b|redis\s*key|缓存\s*(?:key|地址|实例|库|db)|cache\s*(?:key|db|redis)/i.test(q)) return 'redis'
   if (/数据库|库表|库名|表名|mysql|schema|db\d+/i.test(q)) return 'db'
-  if (/地址|链接|url|入口|页面地址|配置地址|乐搭|leda|跳转/i.test(q)) return 'url'
   return ''
 }
 
@@ -402,15 +551,34 @@ function kbExtractAddressValue(rawValue) {
   return value
 }
 
+function kbLooksLikeAddressLabel(label) {
+  const text = kbCleanAddressLabel(label)
+  if (!text || text.length > 80) return false
+  return /地址|链接|入口|页面|列表|后台|前台|购买|详情|课包|班级|签到|配置|URL|url|H5|h5|CMS|cms|Agile|agile/i.test(text)
+}
+
+function kbStandaloneAddressFromLine(line) {
+  const text = String(line || '')
+    .trim()
+    .replace(/^>\s?/, '')
+    .replace(/^\s*(?:[-*]|\d+[.)、])\s+/, '')
+  if (!text || /^!\[[^\]]*]\(/.test(text)) return ''
+  const address = kbExtractAddressValue(text)
+  if (!kbLooksLikeAddress(address) || kbIsLikelyAttachmentUrl(address, line)) return ''
+  return address
+}
+
 function kbParseAddressRowLine(line, sourceFile, section = '') {
   const normalized = String(line || '')
     .trim()
     .replace(/^>\s?/, '')
+  if (/^(?:[-*]\s*)?(?:https?:\/\/|\[[^\]]*https?:\/\/|!\[[^\]]*]\()/i.test(normalized)) return null
   const m = normalized.match(/^\s*(?:[-*]\s+)?(.+?)[：:]\s*(.+)$/)
   if (!m) return null
   const label = kbCleanAddressLabel(m[1])
   if (kbIsGeneratedIngestMetaLabel(label)) return null
   const address = kbExtractAddressValue(m[2])
+  if (kbIsLikelyAttachmentUrl(address, line)) return null
   if (!label || !kbLooksLikeAddress(address)) return null
   return {
     label,
@@ -426,18 +594,58 @@ function kbExtractAddressRowsFromText(body, sourceFile = '') {
   const rows = []
   const seen = new Set()
   let section = ''
+  let pendingLabel = ''
+  let pendingBudget = 0
+  const pushRow = (row) => {
+    if (!row) return
+    const key = `${row.label}\u0000${row.address}\u0000${row.sourceFile}`
+    if (seen.has(key)) return
+    seen.add(key)
+    rows.push(row)
+  }
   for (const line of String(body || '').split('\n')) {
     const heading = line.match(/^#{2,6}\s+(.+)$/)
     if (heading) {
       section = heading[1].trim()
+      pendingLabel = ''
+      pendingBudget = 0
       continue
     }
     const row = kbParseAddressRowLine(line, sourceFile, section)
-    if (!row) continue
-    const key = `${row.label}\u0000${row.address}\u0000${row.sourceFile}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    rows.push(row)
+    if (row) {
+      pushRow(row)
+      pendingBudget = pendingLabel ? Math.max(pendingBudget - 1, 0) : 0
+      continue
+    }
+
+    const normalized = String(line || '')
+      .trim()
+      .replace(/^>\s?/, '')
+      .replace(/^\s*(?:[-*]|\d+[.)、])\s+/, '')
+    const labelOnly = normalized.match(/^(.{2,80}?)[：:]\s*$/)
+    if (labelOnly && kbLooksLikeAddressLabel(labelOnly[1])) {
+      pendingLabel = kbCleanAddressLabel(labelOnly[1])
+      pendingBudget = 8
+      continue
+    }
+
+    if (pendingLabel && pendingBudget > 0) {
+      const address = kbStandaloneAddressFromLine(line)
+      if (address) {
+        pushRow({
+          label: pendingLabel,
+          address,
+          sourceFile,
+          section,
+          env: kbExtractEnv(`${pendingLabel} ${address}`),
+          type: kbAddressType(address)
+        })
+        pendingBudget = 8
+      } else if (normalized) {
+        pendingBudget -= 1
+      }
+      if (pendingBudget <= 0) pendingLabel = ''
+    }
   }
   return rows
 }
@@ -736,7 +944,7 @@ function kbSourceMeta(item) {
     score: Number(item.score.toFixed(4)),
     matchType: item.matchType,
     similarity: Number(item.fuzzyScore.toFixed(4)),
-    matchedTerms: item.matchedTerms.slice(0, 10),
+    matchedTerms: kbReadableMatchedTerms(item.matchedTerms, 10),
     reason: item.reason
   }
 }
@@ -754,6 +962,188 @@ function kbBuildCombinedAnalysis(matches, subst) {
     }
   }
   return blocks.join('\n\n')
+}
+
+function kbStripMarkdownForRag(text) {
+  return String(text || '')
+    .replace(/^---\n[\s\S]*?\n---\n?/m, '')
+    .replace(/```[\s\S]*?```/g, (block) => {
+      const code = block.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/```$/, '').trim()
+      return code ? `\n${code}\n` : '\n'
+    })
+    .replace(/!\[[^\]]*]\([^)]+\)/g, ' ')
+    .replace(/\[([^\]]+)]\(([^)]+)\)/g, '$1 $2')
+    .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?]]/g, '$2 $1')
+    .replace(/^[>#]\s*/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '- ')
+    .replace(/\r\n/g, '\n')
+}
+
+function kbChunkTextForRag(body, options = {}) {
+  const maxChars = Math.max(300, Number(options.maxChars || KB_RAG_MAX_CHARS))
+  const minChars = Math.max(20, Number(options.minChars || KB_RAG_MIN_CHARS))
+  const lines = kbStripMarkdownForRag(body).split('\n')
+  const chunks = []
+  let section = ''
+  let buf = []
+  let len = 0
+
+  const flush = () => {
+    const text = kbCollapseWhitespace(buf.join('\n'))
+    buf = []
+    len = 0
+    if (text.length >= minChars) chunks.push({ section, text })
+  }
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd()
+    const heading = line.match(/^#{1,6}\s+(.+)$/)
+    if (heading) {
+      flush()
+      section = heading[1].trim()
+      buf.push(line.replace(/^#+\s+/, ''))
+      len += line.length
+      continue
+    }
+    if (!line.trim()) {
+      if (len >= maxChars * 0.65) flush()
+      else if (buf.length && buf[buf.length - 1] !== '') buf.push('')
+      continue
+    }
+    if (len + line.length > maxChars && len >= minChars) flush()
+    buf.push(line)
+    len += line.length
+  }
+  flush()
+  return chunks
+}
+
+function kbBuildRagChunksForNote(note, synonymMap) {
+  const noteTitle = kbFirstHeading(note.body) || path.basename(note.name, '.md')
+  const baseText = [note.name, noteTitle, note.aliases?.join(' ')].filter(Boolean).join('\n')
+  return kbChunkTextForRag(note.body).map((chunk, index) => {
+    const tokenText = kbExpandTextWithSynonyms(`${baseText}\n${chunk.section}\n${chunk.text}`, synonymMap)
+    return {
+      id: createHash('sha1').update(`${note.name}\n${index}\n${chunk.text}`).digest('hex').slice(0, 16),
+      file: note.name,
+      title: noteTitle,
+      section: chunk.section,
+      text: chunk.text,
+      index,
+      mtime: note.mtime,
+      source: note.source,
+      confidence: note.confidence,
+      appliesTo: note.appliesTo,
+      notFor: note.notFor,
+      tokenMap: kbWeightedTokenMap([
+        { text: kbExpandTextWithSynonyms(baseText, synonymMap), weight: 2.4 },
+        { text: kbExpandTextWithSynonyms(chunk.section, synonymMap), weight: 1.6 },
+        { text: tokenText, weight: 1 }
+      ])
+    }
+  })
+}
+
+function kbSerializableTokenMap(tokenMap) {
+  return Object.fromEntries([...(tokenMap || new Map()).entries()])
+}
+
+function kbTokenMapFromObject(value) {
+  return new Map(Object.entries(value || {}).map(([k, v]) => [k, Number(v) || 0]))
+}
+
+function kbRagChunkMeta(chunk, score, matchedTerms, reason = 'RAG 片段召回') {
+  return {
+    file: chunk.file,
+    score: Number(score.toFixed(4)),
+    matchType: 'rag-chunk',
+    similarity: Number(score.toFixed(4)),
+    matchedTerms: kbReadableMatchedTerms(matchedTerms, 10),
+    reason,
+    section: chunk.section,
+    chunkId: chunk.id
+  }
+}
+
+function kbRagIsStrongTerm(term) {
+  const t = String(term || '').trim()
+  if (!t || KB_RAG_GENERIC_TERMS.has(t)) return false
+  if (/^\d{2,}$/.test(t)) return true
+  if (/[a-z]/i.test(t)) return t.length >= 3
+  return t.length >= 3
+}
+
+function kbRagTermWeight(term) {
+  const t = String(term || '').trim()
+  if (!t) return 0
+  if (KB_RAG_GENERIC_TERMS.has(t)) return 0.1
+  if (/^\d{2,}$/.test(t)) return 2.2
+  if (/[a-z]/i.test(t)) return t.length >= 6 ? 2.2 : 1.6
+  if (t.length >= 5) return 2
+  if (t.length >= 3) return 1.35
+  return 0.2
+}
+
+function kbRagOverlapScore(queryTokens, noteTokenMap) {
+  if (!queryTokens.length || !noteTokenMap?.size) {
+    return { score: 0, matchedTerms: [], strongTerms: [], strongScore: 0 }
+  }
+  let hit = 0
+  let possible = 0
+  let strongScore = 0
+  const matched = []
+  const strong = []
+  for (const token of queryTokens) {
+    const queryWeight = kbRagTermWeight(token)
+    if (!queryWeight) continue
+    possible += queryWeight
+    const noteWeight = noteTokenMap.get(token) || 0
+    if (!noteWeight) continue
+    const termHit = Math.min(queryWeight * 2.2, queryWeight * Math.min(2.2, noteWeight))
+    hit += termHit
+    matched.push(token)
+    if (kbRagIsStrongTerm(token)) {
+      strong.push(token)
+      strongScore += termHit
+    }
+  }
+  return {
+    score: possible ? Math.min(1, hit / possible) : 0,
+    matchedTerms: matched.slice(0, 16),
+    strongTerms: strong.slice(0, 12),
+    strongScore
+  }
+}
+
+function kbRagHasPhraseEvidence(question, chunk) {
+  const compactChunk = kbMaskDigitsAndNoise([chunk.title, chunk.section, chunk.text].filter(Boolean).join('\n'))
+  const strongPhrases = kbTokenize(question)
+    .filter(kbRagIsStrongTerm)
+    .filter((token) => token.length >= 4 || /[a-z0-9]/i.test(token))
+  return strongPhrases.some((term) => compactChunk.includes(kbMaskDigitsAndNoise(term)))
+}
+
+function kbRagAcceptHit(item, threshold) {
+  const strongCount = item.strongTerms.length
+  if (item.idMatches.length) return item.score >= Math.max(0.32, threshold - 0.08)
+  if (item.phraseEvidence && item.score >= threshold && strongCount >= 1) return true
+  if (item.score >= Math.max(0.62, threshold + 0.12) && strongCount >= 2) return true
+  return false
+}
+
+function kbBuildRagAnalysis(hits) {
+  return hits
+    .map((hit, idx) => {
+      const title = hit.chunk.section || hit.chunk.title || path.basename(hit.chunk.file, '.md')
+      return [
+        `### RAG 召回 ${idx + 1}：${title}`,
+        '',
+        hit.chunk.text,
+        '',
+        `来源：${hit.chunk.file}`
+      ].join('\n')
+    })
+    .join('\n\n')
 }
 
 function kbPrepareAddressRows(rows, synonymMap) {
@@ -829,8 +1219,9 @@ function kbScoreAddressRow(row, queryProfile, synonymMap) {
     )
   )
   const reasonParts = []
-  if (labelOverlap.matchedTerms.length) {
-    reasonParts.push(`命中关键词：${labelOverlap.matchedTerms.slice(0, 6).join('、')}`)
+  const readableMatchedTerms = kbReadableMatchedTerms(labelOverlap.matchedTerms, 10)
+  if (readableMatchedTerms.length) {
+    reasonParts.push(`命中关键词：${readableMatchedTerms.slice(0, 6).join('、')}`)
   }
   if (questionEnv && row.env === questionEnv) reasonParts.push(`环境匹配：${questionEnv}`)
   if (preferredType && kbAddressTypeMatches(row, preferredType)) reasonParts.push(`类型匹配：${preferredType}`)
@@ -843,7 +1234,7 @@ function kbScoreAddressRow(row, queryProfile, synonymMap) {
     exactLike,
     addressExactLike,
     preferredType,
-    matchedTerms: labelOverlap.matchedTerms,
+    matchedTerms: readableMatchedTerms,
     reason: reasonParts.join('；') || '名称与地址映射匹配'
   }
 }
@@ -931,11 +1322,15 @@ function kbFirstNonEmptyLine(value) {
 
 function kbExtractUrls(text) {
   const out = []
-  const re = /https?:\/\/[^\s<>"'`]+/gi
-  let m
-  while ((m = re.exec(String(text || ''))) !== null) {
-    out.push(m[0].replace(/[，。；、）)\]}]+$/u, ''))
-    if (out.length >= 12) break
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const re = /https?:\/\/[^\s<>"'`()\]]+/gi
+    let m
+    while ((m = re.exec(line)) !== null) {
+      const url = m[0].replace(/[，。；、）)\]}]+$/u, '')
+      if (kbIsLikelyAttachmentUrl(url, line)) continue
+      out.push(url)
+      if (out.length >= 12) return kbUnique(out)
+    }
   }
   return kbUnique(out)
 }
@@ -966,6 +1361,7 @@ function kbExtractSqlTableNames(text) {
 
 function kbBuildKnowledgeProfile(text, options = {}) {
   const raw = String(text || '').trim()
+  const intentText = kbExpandQueryIntentText(raw)
   const category = options.category || kbInferIngestCategory(raw, options.source || '')
   const title = options.title || kbIngestTitle(raw, category)
   const aliases = kbUnique([...(options.aliases || []), ...kbIngestAliases(raw, title)])
@@ -974,11 +1370,11 @@ function kbBuildKnowledgeProfile(text, options = {}) {
   const sqlTables = kbExtractSqlTableNames(raw)
   const ids = kbExtractIds(raw)
   const env = kbExtractEnv(raw)
-  const preferredAddressType = kbAddressPreferredType(raw)
-  const addressIntent = kbHasAddressIntent(raw) || addressRows.length > 0 || Boolean(preferredAddressType)
+  const preferredAddressType = kbAddressPreferredType(intentText)
+  const addressIntent = kbHasAddressIntent(intentText) || addressRows.length > 0 || Boolean(preferredAddressType)
   const searchText = [
     title,
-    raw,
+    intentText,
     aliases.join(' '),
     addressRows.map((row) => `${row.label} ${row.address} ${row.type} ${row.env}`).join('\n'),
     codeTokens.join(' '),
@@ -1005,11 +1401,48 @@ function kbBuildKnowledgeProfile(text, options = {}) {
   }
 }
 
+function kbHasExplicitAddressMappingSignal(text, urls, addressRows) {
+  const raw = String(text || '')
+  if (addressRows.length) return true
+  if (!urls.length) return false
+  return /地址|链接|入口|页面|后台|前台|列表|购买|详情|课包|班级|签到|配置地址|页面地址|url|URL|H5|h5|CMS|cms|Agile|agile|乐搭|leda|Apollo|apollo|Redis|redis/i.test(raw)
+}
+
+function kbHasStrongDomainRuleSignal(text) {
+  return /兑换流程|兑换码|单店卡|单城卡|核销|confirmPrompt|自动续费|业务规则|规则口径|平台训练营[\s\S]{0,80}(?:权益|限购|退款|优惠券|业务线|确认页|支持|不支持)|膨胀金|下单确认页|业务线.*(?:都有|只有|支持|不支持)|权益.*(?:购买|约课|发放)/.test(
+    String(text || '')
+  )
+}
+
+function kbAddressMappingCategory(reason = '识别到地址、后台入口、乐搭模板或配置映射') {
+  return {
+    key: 'address-mapping',
+    label: '配置地址',
+    dir: '',
+    preferredRelPath: KB_INGEST_ADDRESS_RELPATH,
+    reason
+  }
+}
+
 function kbInferIngestCategory(content, source = '') {
   const text = String(content || '')
   const lower = text.toLowerCase()
   const urls = kbExtractUrls(text)
   const addressRows = kbExtractAddressRowsFromText(text)
+  const strongDomainRule = kbHasStrongDomainRuleSignal(text)
+  if (kbHasExplicitAddressMappingSignal(text, urls, addressRows) && !strongDomainRule) {
+    return kbAddressMappingCategory('识别到显式链接、入口或地址映射')
+  }
+  if (strongDomainRule || /兑换流程|兑换码|单店卡|单城卡|核销|confirmPrompt|业务线|会员卡|训练次卡|自动续费/.test(text)) {
+    return {
+      key: 'domain-rule',
+      label: '业务规则',
+      dir: '业务规则',
+      reason: strongDomainRule
+        ? '识别到平台训练营、权益、课包或业务线规则口径'
+        : '识别到兑换、核销、卡范围或会员卡业务链路规则'
+    }
+  }
   const hasSql =
     /```sql/i.test(text) ||
     /\b(select|with|update|insert|delete)\b[\s\S]{0,120}\b(from|where|join|set|into)\b/i.test(text) ||
@@ -1045,13 +1478,7 @@ function kbInferIngestCategory(content, source = '') {
     addressRows.some((row) => ['url', 'redis', 'db'].includes(row.type)) ||
     /地址|链接|入口|后台|乐搭|leda|模板|模版|配置地址|页面地址|Apollo|apollo|Redis|redis/.test(text)
   ) {
-    return {
-      key: 'address-mapping',
-      label: '配置地址',
-      dir: '',
-      preferredRelPath: KB_INGEST_ADDRESS_RELPATH,
-      reason: '识别到地址、后台入口、乐搭模板或配置映射'
-    }
+    return kbAddressMappingCategory()
   }
   if (
     /缺陷|线上|prod|PROD|bug|BUG|测试边界|兼容|用例|回归|边界|风险|老活动|老数据|新老|历史数据/.test(text)
@@ -1107,11 +1534,71 @@ function kbInferIngestCategory(content, source = '') {
 
 function kbIngestTitle(content, category) {
   const lines = String(content || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+  const heading = lines.map((line) => line.match(/^#\s+(.+)$/)?.[1]?.trim()).find(Boolean)
   const labeled = lines
     .map((line) => line.match(/^(?:问题|主题|标题|名称|结论|场景|接口|SQL|sql)[:：]\s*(.+)$/)?.[1]?.trim())
     .find(Boolean)
-  const first = labeled || lines.find((line) => !/^[-*#>`|]/.test(line)) || lines[0] || category.label || '知识增量'
+  const first = heading || labeled || lines.find((line) => !/^[-*#>`|]/.test(line)) || lines[0] || category.label || '知识增量'
   return kbMdOneLine(first, 48).replace(/^#+\s*/, '') || '知识增量'
+}
+
+function kbCleanDisplayKeyword(value) {
+  return String(value || '')
+    .replace(/^[\[(]+|[\])]+$/g, '')
+    .replace(/^\s*[-*#>\d.)、]+/, '')
+    .replace(/\*\*|`/g, '')
+    .replace(/[：:]\s*$/, '')
+    .replace(/^(?:问题|主题|标题|名称|结论|场景|接口|SQL|sql|页面|地址|链接|入口)[：:]/, '')
+    .trim()
+}
+
+function kbLooksLikeLowValueDisplayKeyword(value) {
+  const text = String(value || '').trim()
+  if (!text) return true
+  if (/^\d+$/.test(text)) return true
+  if (/^(?:相关|链接|地址|入口|页面|后台|前台|列表|购买|详情|测试|共享|自动生成|图片|图片展示|原始输入|核心沉淀|https?|www|com|cn)$/i.test(text)) return true
+  if (/^https?:\/\//i.test(text) || /^https?$/i.test(text)) return true
+  if (/internal-api-drive-stream/i.test(text)) return true
+  if (text.length > 28) return true
+  return false
+}
+
+function kbDisplayKeywordCandidates(content, title, addressRows = []) {
+  const text = String(content || '')
+  const candidates = []
+  const push = (value) => {
+    const cleaned = kbCleanDisplayKeyword(value)
+    if (!kbLooksLikeLowValueDisplayKeyword(cleaned)) candidates.push(cleaned)
+  }
+
+  push(title)
+  for (const row of addressRows) push(row.label)
+
+  const explicit = text.match(/(?:别名|同义词|aliases?|关键词)[:：]\s*([^\n]+)/i)
+  if (explicit?.[1]) {
+    for (const item of explicit[1].split(/[、,，/]/)) push(item)
+  }
+
+  for (const line of text.split(/\r?\n/).slice(0, 80)) {
+    const normalized = line.trim()
+    if (!normalized || /^https?:\/\//i.test(normalized) || /^!\[[^\]]*]\(/.test(normalized)) continue
+    const labeled = normalized.match(/^(?:问题|主题|标题|名称|场景|页面|入口|链接|地址)[:：]\s*(.+)$/i)
+    if (labeled?.[1]) push(labeled[1])
+    const labelOnly = normalized.match(/^(.{2,80}?)[：:]\s*$/)
+    if (labelOnly && kbLooksLikeAddressLabel(labelOnly[1])) push(labelOnly[1])
+  }
+
+  const phraseMatches = text.match(/平台训练营|训练营|兑换码|单店卡|单城卡|课包购买|班级链接|后台班级列表|课包改价|签到链接|Mock数据|会员卡|私教|团课/g) || []
+  for (const item of phraseMatches) push(item)
+
+  const ascii = text.match(/[a-z][a-z0-9_-]{2,}/gi) || []
+  for (const item of ascii.slice(0, 20)) push(item)
+
+  return kbUnique(candidates).filter((term, _, all) => {
+    const compact = kbCompactForCompare(term)
+    if (!compact) return false
+    return !all.some((other) => other !== term && kbCompactForCompare(other).includes(compact) && other.length > term.length)
+  })
 }
 
 function kbIngestAliases(content, title) {
@@ -1125,11 +1612,9 @@ function kbIngestAliases(content, title) {
   for (const env of ['sit', 'uat', 'fat', 'prod']) {
     if (new RegExp(`(^|[^a-z0-9])${env}([^a-z0-9]|$)`, 'i').test(text)) envs.push(env.toUpperCase())
   }
-  const tokens = kbTokenize(`${title} ${text}`)
-    .filter((token) => token.length >= 2 && token.length <= 18)
-    .filter((token) => !/^\d+$/.test(token))
-    .slice(0, 12)
-  return kbUnique([...explicit, ...envs, ...tokens]).slice(0, 16)
+  const addressRows = kbExtractAddressRowsFromText(text)
+  const readable = kbDisplayKeywordCandidates(content, title, addressRows)
+  return kbUnique([...explicit, ...envs, ...readable]).slice(0, 16)
 }
 
 function kbExtractConclusionLines(content) {
@@ -1195,7 +1680,7 @@ function kbBuildIngestAppendMarkdown({ content, category, title, aliases, source
   if (aliases.length) lines.push(`- **别名/关键词：** ${aliases.slice(0, 10).join('、')}`)
   if (profile?.env) lines.push(`- **环境：** ${profile.env.toUpperCase()}`)
   if (profile?.preferredAddressType) lines.push(`- **地址类型：** ${profile.preferredAddressType}`)
-  if (profile?.codeTokens?.length) lines.push(`- **代码/API：** ${profile.codeTokens.slice(0, 8).join('、')}`)
+  if (category.key !== 'address-mapping' && profile?.codeTokens?.length) lines.push(`- **代码/API：** ${profile.codeTokens.slice(0, 8).join('、')}`)
   if (profile?.sqlTables?.length) lines.push(`- **库表：** ${profile.sqlTables.slice(0, 8).join('、')}`)
   lines.push(`- **去重指纹：** ${hash}`)
   const addressLines = kbIngestAddressLines(content, profile)
@@ -1292,10 +1777,239 @@ function kbBuildAddressAnalysis(rows) {
     .join('\n\n')
 }
 
-export function createKnowledgeBaseService({ kbDir, archiveDir }) {
+function kbEnvFlag(value, defaultValue = false) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return defaultValue
+  if (/^(1|true|yes|on|enabled)$/i.test(raw)) return true
+  if (/^(0|false|no|off|disabled)$/i.test(raw)) return false
+  return defaultValue
+}
+
+function kbNormalizeGbrainMode(value) {
+  const mode = String(value || KB_GBRAIN_DEFAULT_QUERY_MODE).trim().toLowerCase()
+  return ['think', 'query', 'search'].includes(mode) ? mode : KB_GBRAIN_DEFAULT_QUERY_MODE
+}
+
+function kbNormalizeGbrainPriority(value) {
+  const priority = String(value || KB_GBRAIN_DEFAULT_PRIORITY).trim().toLowerCase()
+  return ['primary', 'fallback', 'off'].includes(priority) ? priority : KB_GBRAIN_DEFAULT_PRIORITY
+}
+
+function kbTokenizeCommandLine(value) {
+  const text = String(value || '').trim()
+  if (!text) return []
+  const out = []
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)/g
+  let m
+  while ((m = re.exec(text)) !== null) {
+    const raw = m[1] ?? m[2] ?? m[3] ?? ''
+    out.push(raw.replace(/\\(["'\\])/g, '$1'))
+  }
+  return out
+}
+
+function kbGbrainBaseCommand(options = {}) {
+  const configured = kbTokenizeCommandLine(options.command || process.env.GBRAIN_BIN || 'gbrain')
+  return configured.length ? configured : ['gbrain']
+}
+
+function kbGbrainEnv(options = {}) {
+  return {
+    ...process.env,
+    ...(options.env || {})
+  }
+}
+
+async function kbRunGbrainCommand(args, options = {}) {
+  const [bin, ...baseArgs] = kbGbrainBaseCommand(options)
+  const timeout = Math.max(1000, Number(options.timeoutMs || 30000))
+  const { stdout, stderr } = await execFileAsync(bin, [...baseArgs, ...args], {
+    cwd: options.cwd || process.cwd(),
+    env: kbGbrainEnv(options),
+    timeout,
+    maxBuffer: Math.max(1024 * 1024, Number(options.maxBuffer || 8 * 1024 * 1024))
+  })
+  return {
+    stdout: String(stdout || '').trim(),
+    stderr: String(stderr || '').trim()
+  }
+}
+
+function kbTryParseJson(text) {
+  const raw = String(text || '').trim()
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    const firstObj = raw.indexOf('{')
+    const lastObj = raw.lastIndexOf('}')
+    if (firstObj !== -1 && lastObj > firstObj) {
+      try {
+        return JSON.parse(raw.slice(firstObj, lastObj + 1))
+      } catch {
+        /* try array below */
+      }
+    }
+    const firstArr = raw.indexOf('[')
+    const lastArr = raw.lastIndexOf(']')
+    if (firstArr !== -1 && lastArr > firstArr) {
+      try {
+        return JSON.parse(raw.slice(firstArr, lastArr + 1))
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null
+}
+
+function kbPlainText(value, max = KB_GBRAIN_MAX_OUTPUT_CHARS) {
+  const text = String(value || '').trim()
+  return text.length > max ? `${text.slice(0, max).trim()}\n\n...（GBrain 输出已截断）` : text
+}
+
+function kbPickFirstString(value, keys) {
+  if (!value || typeof value !== 'object') return ''
+  for (const key of keys) {
+    const v = value[key]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
+}
+
+function kbGbrainResultItems(parsed) {
+  if (Array.isArray(parsed)) return parsed
+  if (!parsed || typeof parsed !== 'object') return []
+  for (const key of ['results', 'hits', 'pages', 'items', 'sources', 'citations']) {
+    if (Array.isArray(parsed[key])) return parsed[key]
+  }
+  return []
+}
+
+function kbGbrainSourceName(item, index = 0) {
+  if (!item || typeof item !== 'object') return `gbrain-result-${index + 1}`
+  const raw = kbPickFirstString(item, [
+    'file',
+    'path',
+    'slug',
+    'title',
+    'source',
+    'sourceFile',
+    'url',
+    'id'
+  ])
+  return raw || `gbrain-result-${index + 1}`
+}
+
+function kbGbrainSourceMeta(item, index = 0) {
+  const file = kbGbrainSourceName(item, index)
+  const score = Number(item?.score ?? item?.similarity ?? item?.rank_score ?? 0)
+  const reason = kbPickFirstString(item, ['evidence', 'reason', 'summary', 'snippet', 'text', 'content'])
+  return {
+    file,
+    score: Number.isFinite(score) ? Number(Math.max(0, Math.min(1, score)).toFixed(4)) : 0,
+    matchType: 'gbrain',
+    similarity: Number.isFinite(score) ? Number(Math.max(0, Math.min(1, score)).toFixed(4)) : 0,
+    matchedTerms: [],
+    reason: reason ? kbMdOneLine(reason, 220) : 'GBrain 召回'
+  }
+}
+
+function kbBuildGbrainAnalysisFromParsed(parsed, fallbackText) {
+  if (Array.isArray(parsed)) return kbBuildGbrainAnalysisFromItems(parsed, fallbackText)
+  if (parsed && typeof parsed === 'object') {
+    const answer = kbPickFirstString(parsed, ['answer', 'analysis', 'summary', 'text', 'content', 'markdown'])
+    const gaps = Array.isArray(parsed.gaps) ? parsed.gaps.map((x) => String(x || '').trim()).filter(Boolean) : []
+    const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.map((x) => String(x || '').trim()).filter(Boolean) : []
+    const parts = []
+    if (answer) parts.push(answer)
+    if (gaps.length) parts.push(['## GBrain 缺口', ...gaps.map((x) => `- ${x}`)].join('\n'))
+    if (warnings.length) parts.push(['## GBrain 提醒', ...warnings.map((x) => `- ${x}`)].join('\n'))
+    if (parts.length) return kbPlainText(parts.join('\n\n'))
+    return kbBuildGbrainAnalysisFromItems(kbGbrainResultItems(parsed), fallbackText)
+  }
+  return kbPlainText(fallbackText)
+}
+
+function kbBuildGbrainAnalysisFromItems(items, fallbackText) {
+  if (!items.length) return kbPlainText(fallbackText)
+  return kbPlainText(
+    items
+      .slice(0, 8)
+      .map((item, idx) => {
+        if (typeof item === 'string') return `### GBrain 召回 ${idx + 1}\n\n${item}`
+        const title = kbPickFirstString(item, ['title', 'slug', 'file', 'path', 'source']) || `GBrain 召回 ${idx + 1}`
+        const body =
+          kbPickFirstString(item, ['snippet', 'summary', 'text', 'content', 'markdown', 'answer']) ||
+          JSON.stringify(item, null, 2)
+        const source = kbGbrainSourceName(item, idx)
+        return [`### ${title}`, '', body, '', `来源：${source}`].join('\n')
+      })
+      .join('\n\n')
+  )
+}
+
+function kbNormalizeGbrainSearchResult({ question, mode, stdout, elapsedMs }) {
+  const parsed = kbTryParseJson(stdout)
+  const items = kbGbrainResultItems(parsed)
+  const primarySources = items.slice(0, 8).map(kbGbrainSourceMeta)
+  const sourceFiles = kbUnique(primarySources.map((x) => x.file))
+  const analysis = kbBuildGbrainAnalysisFromParsed(parsed, stdout)
+  if (!analysis.trim() || /^No results\.?$/i.test(analysis.trim())) {
+    return { found: false, meta: { mode: 'knowledge-base-gbrain', elapsedMs, candidateCount: 0 } }
+  }
+  const bestScore = primarySources[0]?.score || 0
+  return {
+    found: true,
+    sourceFile: sourceFiles[0],
+    sourceFiles,
+    analysis,
+    sql: [],
+    meta: {
+      mode: 'knowledge-base-gbrain',
+      message: `已按 GBrain ${mode} 从知识库召回，未调用 Agent`,
+      sourceFile: sourceFiles[0],
+      sourceFiles,
+      similarity: bestScore,
+      matchType: `gbrain-${mode}`,
+      candidateCount: items.length || primarySources.length || 1,
+      elapsedMs,
+      primarySources,
+      relatedSources: [],
+      source: 'gbrain',
+      confidence: mode,
+      appliesTo: [],
+      notFor: [],
+      question
+    }
+  }
+}
+
+function kbBuildGbrainOptions(options = {}) {
+  return {
+    enabled: kbEnvFlag(options.enabled ?? process.env.GBRAIN_KB_ENABLED, false),
+    priority: kbNormalizeGbrainPriority(options.priority ?? process.env.GBRAIN_KB_PRIORITY),
+    mode: kbNormalizeGbrainMode(options.mode ?? process.env.GBRAIN_KB_QUERY_MODE),
+    command: options.command ?? process.env.GBRAIN_BIN,
+    timeoutMs: Number(options.timeoutMs || process.env.GBRAIN_KB_TIMEOUT_MS || 45000),
+    importTimeoutMs: Number(options.importTimeoutMs || process.env.GBRAIN_KB_IMPORT_TIMEOUT_MS || 120000),
+    embedAfterImport: kbEnvFlag(options.embedAfterImport ?? process.env.GBRAIN_KB_EMBED_AFTER_IMPORT, false),
+    syncOnWrite: kbEnvFlag(options.syncOnWrite ?? process.env.GBRAIN_KB_SYNC_ON_WRITE, true),
+    noEmbed: kbEnvFlag(options.noEmbed ?? process.env.GBRAIN_KB_IMPORT_NO_EMBED, true),
+    extraArgs: kbTokenizeCommandLine(options.extraArgs ?? process.env.GBRAIN_KB_QUERY_ARGS),
+    importArgs: kbTokenizeCommandLine(options.importArgs ?? process.env.GBRAIN_KB_IMPORT_ARGS),
+    env: options.env || {}
+  }
+}
+
+export function createKnowledgeBaseService({ kbDir, archiveDir, ragIndexPath, gbrain = {} }) {
   const rootDir = path.resolve(kbDir)
   const duplicateArchiveDir = path.resolve(archiveDir || path.join(rootDir, '_归档重复'))
+  const ragIndexFile = path.resolve(ragIndexPath || path.join(process.cwd(), 'tmp', 'knowledge-rag-index.json'))
+  const gbrainOptions = kbBuildGbrainOptions(gbrain)
   let reuseIndexCache = null
+  let ragIndexCache = null
+  let gbrainSyncPromise = null
 
   async function listMarkdownFiles(root = rootDir, options = {}) {
     const recursive = options.recursive !== false
@@ -1335,6 +2049,103 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
 
   function invalidateReuseIndex() {
     reuseIndexCache = null
+    ragIndexCache = null
+  }
+
+  function gbrainEnabled() {
+    return Boolean(gbrainOptions.enabled && gbrainOptions.priority !== 'off')
+  }
+
+  async function syncGbrain(options = {}) {
+    const startedAt = Date.now()
+    if (!gbrainEnabled()) {
+      return { ok: false, skipped: true, reason: 'GBrain 未启用' }
+    }
+    if (!existsSync(rootDir)) {
+      return { ok: false, skipped: true, reason: `知识库目录不存在：${rootDir}` }
+    }
+    const importArgs = ['import', rootDir]
+    if (gbrainOptions.noEmbed) importArgs.push('--no-embed')
+    importArgs.push(...gbrainOptions.importArgs)
+    const importOut = await kbRunGbrainCommand(importArgs, {
+      command: gbrainOptions.command,
+      env: gbrainOptions.env,
+      timeoutMs: options.timeoutMs || gbrainOptions.importTimeoutMs,
+      cwd: rootDir
+    })
+    let embedOut = null
+    if (gbrainOptions.embedAfterImport) {
+      embedOut = await kbRunGbrainCommand(['embed', '--stale'], {
+        command: gbrainOptions.command,
+        env: gbrainOptions.env,
+        timeoutMs: options.embedTimeoutMs || gbrainOptions.importTimeoutMs,
+        cwd: rootDir
+      })
+    }
+    return {
+      ok: true,
+      skipped: false,
+      elapsedMs: Date.now() - startedAt,
+      stdout: importOut.stdout,
+      stderr: importOut.stderr,
+      embed: embedOut
+    }
+  }
+
+  function scheduleGbrainSync(reason = 'write') {
+    if (!gbrainEnabled() || !gbrainOptions.syncOnWrite) return null
+    if (gbrainSyncPromise) return gbrainSyncPromise
+    gbrainSyncPromise = syncGbrain({ reason })
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e)
+        console.warn(`[agent-analysis-ui] GBrain sync failed after ${reason}:`, msg)
+        return { ok: false, error: msg }
+      })
+      .finally(() => {
+        gbrainSyncPromise = null
+      })
+    return gbrainSyncPromise
+  }
+
+  async function searchGbrain(question, options = {}) {
+    const q = String(question || '').trim()
+    if (!q || !gbrainEnabled()) {
+      return {
+        found: false,
+        meta: { mode: 'knowledge-base-gbrain', candidateCount: 0, elapsedMs: 0 }
+      }
+    }
+    const startedAt = Date.now()
+    const mode = kbNormalizeGbrainMode(options.mode || gbrainOptions.mode)
+    const args = mode === 'think' ? ['think', q, '--json'] : [mode, q]
+    args.push(...gbrainOptions.extraArgs)
+    try {
+      const out = await kbRunGbrainCommand(args, {
+        command: gbrainOptions.command,
+        env: gbrainOptions.env,
+        timeoutMs: options.timeoutMs || gbrainOptions.timeoutMs,
+        cwd: rootDir
+      })
+      return kbNormalizeGbrainSearchResult({
+        question: q,
+        mode,
+        stdout: out.stdout,
+        elapsedMs: Date.now() - startedAt
+      })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return {
+        found: false,
+        meta: {
+          mode: 'knowledge-base-gbrain',
+          source: 'gbrain',
+          confidence: 'error',
+          error: msg,
+          candidateCount: 0,
+          elapsedMs: Date.now() - startedAt
+        }
+      }
+    }
   }
 
   function canonicalFilename(markdown, fallbackName) {
@@ -1426,6 +2237,7 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     const duplicates = await findDuplicateFiles(normalized, filename)
     const archived = await archiveDuplicateFiles(duplicates)
     invalidateReuseIndex()
+    scheduleGbrainSync('saveNote')
     return { filename, path: target, archived, markdown: normalized }
   }
 
@@ -1523,22 +2335,169 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     return reuseIndexCache
   }
 
+  async function loadRagIndex() {
+    const reuse = await loadReuseIndex()
+    const signature = reuse?.signature || ''
+    if (!signature) return { signature, chunks: [] }
+    if (ragIndexCache?.signature === signature) return ragIndexCache
+
+    try {
+      if (existsSync(ragIndexFile)) {
+        const parsed = JSON.parse(await readFile(ragIndexFile, 'utf8'))
+        if (parsed?.version === KB_RAG_INDEX_VERSION && parsed?.signature === signature && Array.isArray(parsed?.chunks)) {
+          const chunks = parsed.chunks.map((chunk) => ({
+            ...chunk,
+            tokenMap: kbTokenMapFromObject(chunk.tokenMap)
+          }))
+          ragIndexCache = {
+            version: KB_RAG_INDEX_VERSION,
+            signature,
+            rootDir,
+            generatedAt: parsed.generatedAt || '',
+            chunks
+          }
+          return ragIndexCache
+        }
+      }
+    } catch {
+      /* stale or malformed rag index; rebuild below */
+    }
+
+    const chunks = reuse.entries.flatMap((note) => kbBuildRagChunksForNote(note, reuse.synonymMap))
+    ragIndexCache = {
+      version: KB_RAG_INDEX_VERSION,
+      signature,
+      rootDir,
+      generatedAt: new Date().toISOString(),
+      chunks
+    }
+    try {
+      await mkdir(path.dirname(ragIndexFile), { recursive: true })
+      await writeFile(
+        ragIndexFile,
+        JSON.stringify(
+          {
+            ...ragIndexCache,
+            chunks: chunks.map((chunk) => ({
+              ...chunk,
+              tokenMap: kbSerializableTokenMap(chunk.tokenMap)
+            }))
+          },
+          null,
+          2
+        ),
+        'utf8'
+      )
+    } catch {
+      /* index persistence is an optimization; in-memory search still works */
+    }
+    return ragIndexCache
+  }
+
+  async function searchRag(question, options = {}) {
+    const q = String(question || '').trim()
+    if (!q || !existsSync(rootDir)) {
+      return {
+        found: false,
+        hits: [],
+        meta: { mode: 'knowledge-base-rag', candidateCount: 0, elapsedMs: 0 }
+      }
+    }
+    const startedAt = Date.now()
+    const appName = String(options.app || '').trim()
+    const limit = Math.max(1, Math.min(10, Number(options.limit || 5)))
+    const threshold = Math.max(0.2, Math.min(0.9, Number(options.threshold || KB_RAG_DEFAULT_MIN_SCORE)))
+    const { chunks } = await loadRagIndex()
+    const { synonymMap } = await loadReuseIndex()
+    const queryProfile = kbBuildKnowledgeProfile(q, { synonymMap })
+    const queryTokens = queryProfile.tokens || kbTokenize(queryProfile.expandedText || q)
+    const ids = queryProfile.ids || []
+    const scored = chunks
+      .map((chunk) => {
+        const overlap = kbRagOverlapScore(queryTokens, chunk.tokenMap)
+        const fuzzy = Math.max(kbQuestionSimilarity(q, chunk.title), kbQuestionSimilarity(q, chunk.section))
+        const idMatches = ids.filter((id) => String(chunk.text || '').includes(id))
+        const idScore = ids.length ? idMatches.length / ids.length : 0
+        const appMismatch = Boolean(appName && chunk.appliesTo?.length && !chunk.appliesTo.includes(appName))
+        const phraseEvidence = kbRagHasPhraseEvidence(q, chunk)
+        const strongBonus = Math.min(0.12, overlap.strongTerms.length * 0.035)
+        const score = Math.max(
+          0,
+          Math.min(1, overlap.score * 0.68 + fuzzy * 0.1 + idScore * 0.2 + strongBonus + (phraseEvidence ? 0.08 : 0) - (appMismatch ? 0.18 : 0))
+        )
+        return {
+          chunk,
+          score,
+          matchedTerms: overlap.matchedTerms,
+          strongTerms: overlap.strongTerms,
+          strongScore: overlap.strongScore,
+          phraseEvidence,
+          idMatches,
+          reason: idMatches.length
+            ? `命中 ID：${idMatches.join('、')}`
+            : overlap.strongTerms.length
+              ? `命中关键锚点：${overlap.strongTerms.slice(0, 6).join('、')}`
+              : '片段语义近似'
+        }
+      })
+      .filter((x) => x.score >= threshold && kbRagAcceptHit(x, threshold))
+      .sort((a, b) => b.score - a.score || b.chunk.mtime - a.chunk.mtime)
+
+    const deduped = []
+    const seenFiles = new Map()
+    for (const item of scored) {
+      const used = seenFiles.get(item.chunk.file) || 0
+      if (used >= 2) continue
+      seenFiles.set(item.chunk.file, used + 1)
+      deduped.push(item)
+      if (deduped.length >= limit) break
+    }
+
+    const candidateCount = scored.length
+    const found = deduped.length > 0
+    return {
+      found,
+      hits: deduped,
+      analysis: found ? kbBuildRagAnalysis(deduped) : '',
+      meta: {
+        mode: 'knowledge-base-rag',
+        sourceFile: deduped[0]?.chunk.file,
+        sourceFiles: kbUnique(deduped.map((x) => x.chunk.file)),
+        similarity: deduped[0] ? Number(deduped[0].score.toFixed(4)) : 0,
+        matchType: 'rag-chunk',
+        candidateCount,
+        elapsedMs: Date.now() - startedAt,
+        primarySources: deduped.map((hit) => kbRagChunkMeta(hit.chunk, hit.score, hit.matchedTerms, hit.reason)),
+        relatedSources: [],
+        source: 'rag-index',
+        confidence: found ? 'rag' : 'miss',
+        appliesTo: [],
+        notFor: []
+      }
+    }
+  }
+
   function scoreKnowledgeNote(note, question, queryTokens, newIds, appName) {
     const appMatched = appName ? kbAppMatches(note.fm, appName) : true
     const appScopedMismatch = Boolean(appName && !appMatched && note.scopedToApp)
     const { exact: normExact, fuzzy: titleSimilarity, matchType } = kbBestQuestionScore(question, note.texts)
     const { score: tokenScore, matchedTerms } = kbTokenOverlapScore(queryTokens, note.tokenMap)
+    const strongMatchedTerms = kbStrongMatchedTerms(matchedTerms)
+    const readableMatchedTerms = kbReadableMatchedTerms(matchedTerms, 10)
+    const hasMeaningfulAnchor = kbHasMeaningfulQueryAnchor(queryTokens)
     const noteIds = kbUnique([...note.oldIds, ...kbExtractIds(note.fullTexts.join('\n'))])
     const idMatches = newIds.filter((id) => noteIds.includes(id))
     const idScore = newIds.length ? idMatches.length / newIds.length : 0
     const appScore = appName ? (appMatched ? 0.1 : appScopedMismatch ? -0.35 : 0) : 0
     const exactScore = normExact ? 1 : 0
-    const weighted = exactScore * 0.42 + titleSimilarity * 0.24 + tokenScore * 0.3 + idScore * 0.14 + appScore
+    const shortQueryPenalty = question.length <= 8 && !normExact && !idMatches.length ? -0.18 : 0
+    const anchorPenalty = hasMeaningfulAnchor || normExact || idMatches.length ? 0 : -0.25
+    const weighted = exactScore * 0.42 + titleSimilarity * 0.24 + tokenScore * 0.3 + idScore * 0.14 + appScore + shortQueryPenalty + anchorPenalty
     const score = Math.max(0, Math.min(1, weighted))
     let reason = ''
     if (normExact) reason = '提问与可复用问题匹配'
     else if (idMatches.length) reason = `命中 ID：${idMatches.join('、')}`
-    else if (matchedTerms.length) reason = `命中关键词：${matchedTerms.slice(0, 6).join('、')}`
+    else if (readableMatchedTerms.length) reason = `命中关键词：${readableMatchedTerms.slice(0, 6).join('、')}`
     else reason = '近似文本匹配'
     return {
       ...note,
@@ -1549,7 +2508,9 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
       tokenScore,
       score,
       matchType: normExact ? matchType : tokenScore >= 0.48 ? 'keyword-overlap' : 'fuzzy',
-      matchedTerms,
+      matchedTerms: readableMatchedTerms,
+      strongMatchedTerms,
+      hasMeaningfulAnchor,
       idMatches,
       reason
     }
@@ -1558,7 +2519,13 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
   function pickPrimaryMatches(scored) {
     const usable = scored
       .filter((x) => !x.appScopedMismatch)
-      .filter((x) => x.normExact || x.score >= 0.48 || x.tokenScore >= 0.52 || x.fuzzyScore >= 0.76 || x.idMatches.length)
+      .filter((x) => {
+        if (x.normExact || x.idMatches.length) return true
+        if (x.fuzzyScore >= 0.76) return true
+        if (x.score >= 0.48) return true
+        if (x.tokenScore >= 0.52) return (x.strongMatchedTerms?.length || 0) >= 2 || x.fuzzyScore >= 0.5
+        return false
+      })
       .sort((a, b) => {
         if (a.normExact !== b.normExact) return a.normExact ? -1 : 1
         if (Math.abs(b.score - a.score) > 1e-6) return b.score - a.score
@@ -1572,7 +2539,12 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     if (best.normExact || best.score >= 0.82) return [best]
     const minScore = Math.max(0.48, best.score - 0.18)
     return usable
-      .filter((x) => x === best || (x.score >= minScore && (x.tokenScore >= 0.42 || x.idMatches.length)))
+      .filter((x) => {
+        if (x === best || x.idMatches.length) return true
+        if (x.score < minScore) return false
+        if (x.tokenScore < 0.42) return false
+        return (x.strongMatchedTerms?.length || 0) >= 2 || x.fuzzyScore >= 0.5
+      })
       .slice(0, 3)
   }
 
@@ -1617,6 +2589,10 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     const startedAt = Date.now()
     if (!q) return { found: false }
     if (!existsSync(rootDir)) return { found: false }
+    if (gbrainEnabled() && gbrainOptions.priority === 'primary') {
+      const gbrainHit = await searchGbrain(q, { app: appName })
+      if (gbrainHit.found && gbrainHit.analysis?.trim()) return gbrainHit
+    }
 
     const { entries: notes, synonymMap } = await loadReuseIndex()
     const queryProfile = kbBuildKnowledgeProfile(q, { synonymMap })
@@ -1665,7 +2641,44 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     const scored = notes.map((note) => scoreKnowledgeNote(note, q, queryProfile.tokens, queryProfile.ids, appName))
     const candidateCount = scored.filter((x) => !x.appScopedMismatch && (x.score >= 0.32 || x.tokenScore >= 0.38 || x.fuzzyScore >= 0.7 || x.idMatches.length)).length
     const primary = pickPrimaryMatches(scored)
-    if (!primary.length) return { found: false, meta: { mode: 'knowledge-base', candidateCount, elapsedMs: Date.now() - startedAt } }
+    const tryGbrainFallback = async () => {
+      if (!gbrainEnabled() || gbrainOptions.priority !== 'fallback') return null
+      const gbrainHit = await searchGbrain(q, { app: appName })
+      return gbrainHit.found && gbrainHit.analysis?.trim() ? gbrainHit : null
+    }
+    if (!primary.length) {
+      const rag = await searchRag(q, {
+        app: appName,
+        limit: 4,
+        threshold: Number(process.env.KB_RAG_MIN_SCORE || KB_RAG_FALLBACK_MIN_SCORE)
+      })
+      if (rag.found && rag.analysis?.trim()) {
+        const best = rag.hits[0]
+        const msg = `已按轻量 RAG 从知识库召回 ${rag.hits.length} 个片段（最高匹配 ${Math.round((best?.score || 0) * 100)}%），未调用 Agent`
+        return {
+          found: true,
+          sourceFile: best?.chunk.file,
+          sourceFiles: rag.meta.sourceFiles,
+          analysis: rag.analysis,
+          sql: [],
+          meta: {
+            ...rag.meta,
+            message: msg,
+            elapsedMs: Date.now() - startedAt
+          }
+        }
+      }
+      const gbrainHit = await tryGbrainFallback()
+      if (gbrainHit) {
+        gbrainHit.meta = {
+          ...(gbrainHit.meta || {}),
+          localCandidateCount: candidateCount,
+          elapsedMs: Date.now() - startedAt
+        }
+        return gbrainHit
+      }
+      return { found: false, meta: { mode: 'knowledge-base', candidateCount, elapsedMs: Date.now() - startedAt } }
+    }
     const related = pickRelatedMatches(primary, scored)
     const matches = [...primary, ...related]
 
@@ -1678,7 +2691,38 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     const subst = (t) => (map.size ? kbApplySubstMap(t, map) : t)
 
     const analysisText = kbBuildCombinedAnalysis(matches, subst)
-    if (!analysisText.trim()) return { found: false, meta: { mode: 'knowledge-base', candidateCount, elapsedMs: Date.now() - startedAt } }
+    if (!analysisText.trim()) {
+      const rag = await searchRag(q, {
+        app: appName,
+        limit: 4,
+        threshold: Number(process.env.KB_RAG_MIN_SCORE || KB_RAG_FALLBACK_MIN_SCORE)
+      })
+      if (rag.found && rag.analysis?.trim()) {
+        const best = rag.hits[0]
+        return {
+          found: true,
+          sourceFile: best?.chunk.file,
+          sourceFiles: rag.meta.sourceFiles,
+          analysis: rag.analysis,
+          sql: [],
+          meta: {
+            ...rag.meta,
+            message: `已按轻量 RAG 从知识库召回 ${rag.hits.length} 个片段（最高匹配 ${Math.round((best?.score || 0) * 100)}%），未调用 Agent`,
+            elapsedMs: Date.now() - startedAt
+          }
+        }
+      }
+      const gbrainHit = await tryGbrainFallback()
+      if (gbrainHit) {
+        gbrainHit.meta = {
+          ...(gbrainHit.meta || {}),
+          localCandidateCount: candidateCount,
+          elapsedMs: Date.now() - startedAt
+        }
+        return gbrainHit
+      }
+      return { found: false, meta: { mode: 'knowledge-base', candidateCount, elapsedMs: Date.now() - startedAt } }
+    }
     const sql = []
     for (const item of matches) sql.push(...kbExtractSqlBlocksSubst(item.body, subst))
     const routedSql = routeSqlBlocks(sql, q).sqlBlocks
@@ -1743,10 +2787,21 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
           kbMaskDigitsAndNoise(path.basename(note.name, '.md')).includes(kbMaskDigitsAndNoise(title).slice(0, 12))
             ? 0.08
             : 0
+        const sameTitleLike = sameTitleBoost > 0 || kbMaskDigitsAndNoise(note.name).includes(kbMaskDigitsAndNoise(title).slice(0, 12))
         const score = Math.max(0, Math.min(1, base.score + preferredBoost + categoryBoost + addressBoost + sameTitleBoost))
+        const appendEligible = Boolean(
+          preferredBoost > 0 ||
+            base.normExact ||
+            (base.idMatches?.length && base.fuzzyScore >= 0.55) ||
+            sameTitleLike ||
+            base.fuzzyScore >= 0.82 ||
+            (score >= 0.82 && base.tokenScore >= 0.62 && (base.strongMatchedTerms?.length || 0) >= 2)
+        )
         return {
           ...base,
           score,
+          appendEligible,
+          sameTitleLike,
           reason:
             preferredBoost > 0
               ? `固定归属：${preferredRelPath}`
@@ -1772,7 +2827,7 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
       action = 'append'
       targetRelPath = KB_INGEST_INBOX_RELPATH
       confidence = 0.35
-    } else if (best && (preferredRelPath || best.score >= 0.56 || best.tokenScore >= 0.58 || best.idMatches?.length)) {
+    } else if (best && best.appendEligible) {
       action = 'append'
       targetRelPath = best.name
       confidence = Math.max(preferredRelPath ? 0.9 : 0, Math.min(0.98, best.score || 0.72))
@@ -1873,6 +2928,7 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     }
     await writeFile(targetFullPath, `${kbCollapseWhitespace(nextMarkdown)}\n`, 'utf8')
     invalidateReuseIndex()
+    scheduleGbrainSync('ingestKnowledge')
     return {
       ...plan,
       mode: 'write',
@@ -1891,6 +2947,9 @@ export function createKnowledgeBaseService({ kbDir, archiveDir }) {
     ingestKnowledge,
     listMarkdownFiles,
     normalizeMarkdown,
-    saveNote
+    searchGbrain,
+    searchRag,
+    saveNote,
+    syncGbrain
   }
 }

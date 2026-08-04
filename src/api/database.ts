@@ -2,21 +2,39 @@ export type DbStatus =
   | {
       configured: false
       message?: string
-      env?: { host: string; port: number; user: string; database: string }
+      env?: { host: string; port: number; user: string; database: string; profile?: string }
+      profiles?: DbProfiles
     }
   | {
       configured: true
       connected: true
       version?: string
       database?: string
-      env?: { host: string; port: number; user: string; database: string }
+      env?: { host: string; port: number; user: string; database: string; profile?: string }
+      profiles?: DbProfiles
     }
   | {
       configured: true
       connected: false
       error?: string
-      env?: { host: string; port: number; user: string; database: string }
+      env?: { host: string; port: number; user: string; database: string; profile?: string }
+      profiles?: DbProfiles
     }
+
+export type DbProfiles = {
+  activeProfile: string
+  profilesPath: string
+  profiles: Array<{
+    name: string
+    active: boolean
+    host: string
+    port: number
+    user: string
+    database: string
+    source: string
+    schemaHintCount: number
+  }>
+}
 
 export async function fetchDbStatus(): Promise<DbStatus> {
   let res: Response
@@ -89,6 +107,7 @@ export type DbRunSelectResult = {
     mysqlUser: string
     connectionSchema: string
     sessionDatabase: string
+    profile?: string
   }
 }
 

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1920" viewBox="0 0 1800 1920">
+  <rect width="1800" height="1920" fill="#f7faf8"/>
+  <rect x="56" y="48" width="1688" height="150" rx="8" fill="#17211d"/>
+  <text x="104" y="113" fill="#ffffff" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="42" font-weight="700">待改造项清单</text>
+  <text x="104" y="164" fill="#c8d2cd" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="24">仅保留“需要技术改造”项；通过、覆盖、暂缓、不适用与待定项均已移除</text>
+
+  <rect x="56" y="234" width="1688" height="70" fill="#e9efeb"/>
+  <text x="88" y="279" fill="#36443d" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="700">业务 / 能力</text>
+  <text x="430" y="279" fill="#36443d" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="700">模块</text>
+  <text x="770" y="279" fill="#36443d" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="700">需要改造的内容</text>
+
+  <g font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="24" fill="#25312b">
+    <rect x="56" y="304" width="1688" height="116" fill="#ffffff"/><path d="M398 304V420M738 304V420M56 420H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="88" y="374" font-weight="700">会员卡 / 多品牌</text><text x="430" y="374">组合售卖</text><circle cx="790" cy="365" r="11" fill="#d85d24"/><text x="818" y="374">膨胀金逐品牌</text>
+    <rect x="56" y="420" width="1688" height="116" fill="#ffffff"/><path d="M398 420V536M738 420V536M56 536H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="490">优惠券</text><circle cx="790" cy="481" r="11" fill="#d85d24"/><text x="818" y="490">员工券发放</text>
+
+    <rect x="56" y="536" width="1688" height="116" fill="#f2f6f3"/><path d="M398 536V652M738 536V652M56 652H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="88" y="606" font-weight="700">私教</text><text x="430" y="606">特殊活动</text><circle cx="790" cy="597" r="11" fill="#d85d24"/><text x="818" y="606">聚划算透传</text>
+    <rect x="56" y="652" width="1688" height="116" fill="#f2f6f3"/><path d="M398 652V768M738 652V768M56 768H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="722">线上预演</text><circle cx="790" cy="713" r="11" fill="#d85d24"/><text x="818" y="722">部分链路</text>
+
+    <rect x="56" y="768" width="1688" height="116" fill="#ffffff"/><path d="M398 768V884M738 768V884M56 884H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="88" y="838" font-weight="700">训练营</text><text x="430" y="838">商品活动</text><circle cx="790" cy="829" r="11" fill="#d85d24"/><text x="818" y="838">商品活动不支持</text>
+    <rect x="56" y="884" width="1688" height="116" fill="#ffffff"/><path d="M398 884V1000M738 884V1000M56 1000H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="954">优惠券</text><circle cx="790" cy="945" r="11" fill="#d85d24"/><text x="818" y="954">展示与叠加</text>
+    <rect x="56" y="1000" width="1688" height="116" fill="#ffffff"/><path d="M398 1000V1116M738 1000V1116M56 1116H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="1070">线上预演</text><circle cx="790" cy="1061" r="11" fill="#d85d24"/><text x="818" y="1070">需支持</text>
+
+    <rect x="56" y="1116" width="1688" height="116" fill="#f2f6f3"/><path d="M398 1116V1232M738 1116V1232M56 1232H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="88" y="1186" font-weight="700">集市 / 商城</text><text x="430" y="1186">商品活动</text><circle cx="790" cy="1177" r="11" fill="#d85d24"/><text x="818" y="1186">集市不支持</text>
+    <rect x="56" y="1232" width="1688" height="116" fill="#f2f6f3"/><path d="M398 1232V1348M738 1232V1348M56 1348H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="1302">优惠券</text><circle cx="790" cy="1293" r="11" fill="#d85d24"/><text x="818" y="1302">预演发放</text>
+    <rect x="56" y="1348" width="1688" height="116" fill="#f2f6f3"/><path d="M398 1348V1464M738 1348V1464M56 1464H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="1418">特殊活动</text><circle cx="790" cy="1409" r="11" fill="#d85d24"/><text x="818" y="1418">N元任选历史态</text>
+    <rect x="56" y="1464" width="1688" height="116" fill="#f2f6f3"/><path d="M398 1464V1580M738 1464V1580M56 1580H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="1534">线上预演</text><circle cx="790" cy="1525" r="11" fill="#d85d24"/><text x="818" y="1534">权限需回收</text>
+    <rect x="56" y="1580" width="1688" height="116" fill="#f2f6f3"/><path d="M398 1580V1696M738 1580V1696M56 1696H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="430" y="1650">入口检查</text><circle cx="790" cy="1641" r="11" fill="#d85d24"/><text x="818" y="1650">必须参与预演</text>
+
+    <rect x="56" y="1696" width="1688" height="116" fill="#ffffff"/><path d="M398 1696V1812M738 1696V1812M56 1812H1744" stroke="#d8e0db" stroke-width="2"/>
+    <text x="88" y="1766" font-weight="700">熊猫活动</text><text x="430" y="1766">商品活动</text><circle cx="790" cy="1757" r="11" fill="#d85d24"/><text x="818" y="1766">玩法单列</text>
+  </g>
+  <text x="56" y="1873" fill="#64736a" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="20">其余改造项（熊猫活动 3 项、营销 Operation 3 项、乐檬 / CMS 2 项）见续表。</text>
+</svg>

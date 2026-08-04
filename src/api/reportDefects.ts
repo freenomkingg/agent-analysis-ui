@@ -12,11 +12,26 @@ export interface ReportDefectPayload {
   defectAnalysis?: string
   reproduceSteps?: string
   suggestion?: string
+  evidenceType?: string
+  requirementBasis?: string
+  requirementHint?: string
+  storyTitle?: string
+  storyName?: string
+  storyAutoNumber?: string
+  ownerName?: string
+  defectReady?: boolean | string
+  backendBranch?: string
+  frontendBranch?: string
+  tester?: string
   severity?: string
   riskLevel?: string
   owner?: string
   storyId?: string
+  lifecycleId?: string
+  caseId?: string
+  manualConfirmed?: boolean | string
   watchers?: string
+  dryRun?: boolean
 }
 
 export interface ReportDefectResponse {
@@ -32,6 +47,13 @@ export interface ReportDefectResponse {
   error?: string
   payload?: Partial<ReportDefectPayload>
   autoFill?: Record<string, unknown> | null
+  matchedRule?: Record<string, unknown> | null
+  defectGate?: {
+    ready: boolean
+    reasons: string[]
+    caseId?: string
+    oracleId?: string
+  } | null
 }
 
 export async function submitReportDefect(payload: ReportDefectPayload): Promise<ReportDefectResponse> {

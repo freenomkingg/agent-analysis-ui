@@ -1,4 +1,5 @@
 import type { BranchMatchedApp } from './workspace'
+import { jsonRequest, requestJson } from './http'
 
 export type ChatRole = 'user' | 'assistant'
 
@@ -42,21 +43,8 @@ export async function sendChatMessage(payload: {
   useAppContext?: boolean
   branchAppContexts?: BranchMatchedApp[]
 }): Promise<ChatResponse> {
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
+  return requestJson<ChatResponse>('/api/chat', {
+    ...jsonRequest(payload),
+    action: '追问请求'
   })
-  if (!res.ok) {
-    const text = await res.text()
-    let msg = text.trim() || `请求失败 (${res.status})`
-    try {
-      const j = JSON.parse(text) as { error?: string }
-      if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim()
-    } catch {
-      /* 非 JSON 时用原文 */
-    }
-    throw new Error(msg)
-  }
-  return res.json() as Promise<ChatResponse>
 }

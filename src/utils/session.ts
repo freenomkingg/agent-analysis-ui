@@ -12,11 +12,11 @@ export type TestCaseWorkspaceTab =
   | 'upload'
   | 'execute'
   | 'reports'
+  | 'data'
   | 'recording'
   | 'knowledge'
   | 'monitor'
   | 'defect'
-  | 'doc'
   | 'tools'
   | 'none'
 
@@ -57,16 +57,17 @@ function parseTestCaseTab(d: Record<string, unknown>): TestCaseWorkspaceTab {
     t === 'execute' ||
     t === 'generate' ||
     t === 'reports' ||
+    t === 'data' ||
     t === 'recording' ||
     t === 'knowledge' ||
     t === 'monitor' ||
     t === 'defect' ||
-    t === 'doc' ||
     t === 'tools' ||
     t === 'none'
   ) {
     return t
   }
+  if (t === 'doc') return 'none'
   if (t === 'requirement') return 'generate'
   if (t === 'knowledge-ingest') return 'knowledge'
   if (d.testCaseWorkflow === true) return 'generate'
@@ -77,7 +78,7 @@ function parseChatMessages(d: Record<string, unknown>): ChatMessage[] {
   if (!Array.isArray(d.chatMessages)) return []
   return d.chatMessages
     .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-    .map((m) => ({
+    .map((m): ChatMessage => ({
       role: m.role === 'assistant' ? 'assistant' : 'user',
       content: typeof m.content === 'string' ? m.content : ''
     }))

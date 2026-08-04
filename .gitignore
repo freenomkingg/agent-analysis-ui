@@ -1,9 +1,14 @@
 node_modules
 dist
 tmp
+.playwright-cli/
+output/
 .DS_Store
 .idea
+__pycache__/
+*.py[cod]
 *.local
 .env
 .env.*
 !.env.example
+*.local.*

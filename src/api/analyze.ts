@@ -1,4 +1,5 @@
 import type { BranchMatchedApp } from './workspace'
+import { jsonRequest, requestJson } from './http'
 
 export interface SqlSnippet {
   database: string
@@ -32,18 +33,6 @@ export interface AnalyzeResponse {
   }
 }
 
-function backendUnavailableMessage(action: string): string {
-  return `无法连接后端 API（127.0.0.1:8787），${action}未发出。请在 /Users/wangchengjun/Desktop/freenomwork/agent-analysis-ui 目录运行 npm run dev，并确认 8787 服务已启动。`
-}
-
-async function safeFetch(input: RequestInfo | URL, init: RequestInit | undefined, action: string): Promise<Response> {
-  try {
-    return await fetch(input, init)
-  } catch {
-    throw new Error(backendUnavailableMessage(action))
-  }
-}
-
 export type AnalyzeAttachmentPayload = {
   filename: string
   mimeType: string
@@ -62,37 +51,37 @@ export async function analyzeIssue(payload: {
   branchAppContexts?: BranchMatchedApp[]
   attachments?: AnalyzeAttachmentPayload[]
 }): Promise<AnalyzeResponse> {
-  const res = await safeFetch('/api/analyze', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  }, '分析请求')
-  if (!res.ok) {
-    const text = await res.text()
-    let msg = text.trim() || `请求失败 (${res.status})`
-    try {
-      const j = JSON.parse(text) as { error?: string }
-      if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim()
-    } catch {
-      /* 非 JSON 时用原文 */
-    }
-    throw new Error(msg)
-  }
-  return res.json() as Promise<AnalyzeResponse>
+  return requestJson<AnalyzeResponse>('/api/analyze', {
+    ...jsonRequest(payload),
+    action: '分析请求'
+  })
 }
 
 export type TestcaseExecuteTaskStart = {
   id: string
-  status: 'running' | 'complete' | 'error'
+  status: TestcaseExecuteTaskStatus
   stage?: string
   message?: string
   createdAt?: number
   updatedAt?: number
+  lifecycleId?: string
+  lifecyclePath?: string
+}
+
+export type TestcaseExecuteTaskStatus = 'running' | 'awaiting_confirmation' | 'blocked' | 'complete' | 'error' | 'cancelled'
+
+export type ServiceTestPendingAction = {
+  type: string
+  title: string
+  summary: string
+  risk?: string
+  requiresConfirmation?: boolean
+  proposedCommand?: string
 }
 
 export type TestcaseExecuteTaskState = {
   id: string
-  status: 'running' | 'complete' | 'error'
+  status: TestcaseExecuteTaskStatus
   stage?: string
   message?: string
   testcaseCount?: number
@@ -100,8 +89,44 @@ export type TestcaseExecuteTaskState = {
   batchSize?: number
   completedBatches?: number
   completedCases?: number
+  smokeCaseCount?: number
+  currentCaseId?: string
   error?: string
   result?: AnalyzeResponse
+  engine?: 'service-agent' | 'legacy'
+  mode?: 'smoke' | 'full'
+  environment?: 'sit' | 'uat' | 'prod'
+  runDir?: string
+  pendingAction?: ServiceTestPendingAction | null
+  agentMessage?: string
+  artifacts?: {
+    runState?: string
+    reportMarkdown?: string
+    reportJson?: string
+    publishedMarkdown?: string
+    publishedHtml?: string
+    qualityConclusion?: string
+    submissionConclusion?: string
+    releaseConclusion?: string
+    smokeSummary?: Record<string, number>
+    fullSummary?: Record<string, number>
+    submissionGate?: unknown
+  } | null
+  lifecycleId?: string
+  lifecyclePath?: string
+}
+
+export type ServiceTestPreflight = {
+  ready: boolean
+  checkedAt: number
+  submissionEnabled: boolean
+  checks: Array<{
+    key: string
+    label: string
+    ready: boolean
+    detail: string
+    required: boolean
+  }>
 }
 
 export async function startTestcaseExecute(payload: {
@@ -112,41 +137,40 @@ export async function startTestcaseExecute(payload: {
   question: string
   useAppContext?: boolean
   branchAppContexts?: BranchMatchedApp[]
+  attachments?: AnalyzeAttachmentPayload[]
+  executionEngine?: 'service-agent' | 'legacy'
+  environment?: 'sit' | 'uat' | 'prod'
+  requirementContext?: { storyId?: string; url?: string; title?: string }
+  lifecycleId?: string
 }): Promise<TestcaseExecuteTaskStart> {
-  const res = await safeFetch('/api/testcase-execute/start', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  }, '测试执行任务')
-  if (!res.ok) {
-    const text = await res.text()
-    let msg = text.trim() || `请求失败 (${res.status})`
-    try {
-      const j = JSON.parse(text) as { error?: string }
-      if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim()
-    } catch {
-      /* ignore */
-    }
-    throw new Error(msg)
-  }
-  return res.json() as Promise<TestcaseExecuteTaskStart>
+  return requestJson<TestcaseExecuteTaskStart>('/api/testcase-execute/start', {
+    ...jsonRequest(payload),
+    action: '测试执行任务'
+  })
+}
+
+export async function fetchServiceTestPreflight(refresh = false): Promise<ServiceTestPreflight> {
+  const q = refresh ? '?refresh=1' : ''
+  return requestJson<ServiceTestPreflight>(`/api/service-test/preflight${q}`, {
+    action: '服务端测试环境预检'
+  })
+}
+
+export async function resumeTestcaseExecuteTask(
+  taskId: string,
+  payload: { decision: 'continue_readonly' | 'confirm' | 'cancel'; note?: string }
+): Promise<TestcaseExecuteTaskState> {
+  return requestJson<TestcaseExecuteTaskState>(`/api/testcase-execute/${encodeURIComponent(taskId)}/resume`, {
+    ...jsonRequest(payload),
+    action: '服务端测试任务续跑'
+  })
 }
 
 export async function fetchTestcaseExecuteTaskState(taskId: string): Promise<TestcaseExecuteTaskState> {
   const q = new URLSearchParams({ id: taskId })
-  const res = await safeFetch(`/api/testcase-execute/status?${q.toString()}`, undefined, '测试执行进度查询')
-  if (!res.ok) {
-    const text = await res.text()
-    let msg = text.trim() || `请求失败 (${res.status})`
-    try {
-      const j = JSON.parse(text) as { error?: string }
-      if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim()
-    } catch {
-      /* ignore */
-    }
-    throw new Error(msg)
-  }
-  return res.json() as Promise<TestcaseExecuteTaskState>
+  return requestJson<TestcaseExecuteTaskState>(`/api/testcase-execute/status?${q.toString()}`, {
+    action: '测试执行进度查询'
+  })
 }
 
 export async function startTestcaseGenerate(payload: {
@@ -158,39 +182,26 @@ export async function startTestcaseGenerate(payload: {
   useAppContext?: boolean
   branchAppContexts?: BranchMatchedApp[]
   attachments?: AnalyzeAttachmentPayload[]
-}): Promise<TestcaseExecuteTaskStart> {
-  const res = await safeFetch('/api/testcase-generate/start', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  }, '测试用例生成任务')
-  if (!res.ok) {
-    const text = await res.text()
-    let msg = text.trim() || `请求失败 (${res.status})`
-    try {
-      const j = JSON.parse(text) as { error?: string }
-      if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim()
-    } catch {
-      /* ignore */
-    }
-    throw new Error(msg)
+  lifecycleId?: string
+  environment?: 'sit' | 'uat' | 'prod'
+  requirementContext?: {
+    storyId?: string
+    title?: string
+    url?: string
+    prdUrl?: string
+    techDocUrl?: string
+    notes?: string
   }
-  return res.json() as Promise<TestcaseExecuteTaskStart>
+}): Promise<TestcaseExecuteTaskStart> {
+  return requestJson<TestcaseExecuteTaskStart>('/api/testcase-generate/start', {
+    ...jsonRequest(payload),
+    action: '测试用例生成任务'
+  })
 }
 
 export async function fetchTestcaseGenerateTaskState(taskId: string): Promise<TestcaseExecuteTaskState> {
   const q = new URLSearchParams({ id: taskId })
-  const res = await safeFetch(`/api/testcase-generate/status?${q.toString()}`, undefined, '测试用例生成进度查询')
-  if (!res.ok) {
-    const text = await res.text()
-    let msg = text.trim() || `请求失败 (${res.status})`
-    try {
-      const j = JSON.parse(text) as { error?: string }
-      if (j && typeof j.error === 'string' && j.error.trim()) msg = j.error.trim()
-    } catch {
-      /* ignore */
-    }
-    throw new Error(msg)
-  }
-  return res.json() as Promise<TestcaseExecuteTaskState>
+  return requestJson<TestcaseExecuteTaskState>(`/api/testcase-generate/status?${q.toString()}`, {
+    action: '测试用例生成进度查询'
+  })
 }

@@ -2,10 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   analyzeIssue,
+  fetchServiceTestPreflight,
   fetchTestcaseGenerateTaskState,
   fetchTestcaseExecuteTaskState,
+  resumeTestcaseExecuteTask,
   startTestcaseGenerate,
   startTestcaseExecute,
+  type ServiceTestPreflight,
   type SqlSnippet,
   type TestcaseExecuteTaskState
 } from '@/api/analyze'
@@ -16,7 +19,6 @@ import {
   type AgileUploadResponse
 } from '@/api/agileUpload'
 import { sendChatMessage, type ChatMessage } from '@/api/chat'
-import { generateFeishuDoc, insertFeishuDocMedia, type FeishuDocGenerateResponse } from '@/api/feishuDocs'
 import { ingestKnowledgeBase, saveKnowledgeBaseNote, type KnowledgeIngestResponse } from '@/api/knowledgeBase'
 import {
   matchKnowledgeBase,
@@ -24,18 +26,57 @@ import {
   type KnowledgeBaseMatchedSource
 } from '@/api/knowledgeBaseMatch'
 import {
+  analyzeNetworkWatchIssue,
   confirmNetworkWatchDraft,
   fetchNetworkWatchCandidates,
   fetchNetworkWatchDrafts,
+  fetchNetworkWatchFindings,
   fetchNetworkWatchHealth,
+  fetchNetworkWatchExecutionEvidence,
   fetchNetworkWatchSubmitted,
+  fetchNetworkWatchCaseSuggestions,
+  fetchNetworkWatchAutoContextStatus,
+  fetchNetworkWatchReportSelection,
+  fetchCurrentNetworkWatchExecution,
+  fetchRequirementCaseMap,
+  fetchTestcaseMonitorIndex,
+  finishNetworkWatchExecution,
   launchNetworkWatchBrowser,
+  runNetworkWatchDbProbe,
+  startNetworkWatchExecution,
   submitNetworkWatchDraft,
+  updateNetworkWatchExecutionStep,
+  type NetworkWatchExecution,
+  type NetworkWatchExecutionEvidence,
+  type NetworkWatchIssueAnalysis,
+  type NetworkWatchEvent,
   type NetworkWatchCandidate,
   type NetworkWatchDraft,
+  type NetworkWatchExecutionRealtimeEvent,
+  type NetworkWatchFinding,
   type NetworkWatchHealth,
-  type NetworkWatchSubmitted
+  type NetworkWatchCaseSuggestion,
+  type NetworkWatchAutoContextStatus,
+  type NetworkWatchReportSelection,
+  type NetworkWatchSubmitted,
+  type RequirementCaseMap,
+  type TestcaseMonitorCase,
+  type TestcaseMonitorIndex
 } from '@/api/networkWatch'
+import {
+  ensureTestLifecycle,
+  fetchTestLifecycleStatus,
+  type TestLifecycleStageStatus,
+  type TestLifecycleStatus
+} from '@/api/testLifecycle'
+import {
+  executeTestDataTask,
+  fetchTestDataRecipes,
+  fetchTestDataTaskState,
+  startTestDataTask,
+  type TestDataRecipe,
+  type TestDataTaskState
+} from '@/api/testData'
 import {
   deleteTestcaseReport,
   fetchTestcaseFileText,
@@ -43,6 +84,11 @@ import {
   type TestcaseReportFile
 } from '@/api/testcaseReports'
 import { submitReportDefect, type ReportDefectPayload } from '@/api/reportDefects'
+import {
+  validateUserGroups,
+  type UserGroupEnvironmentResult,
+  type UserGroupValidationResult
+} from '@/api/userGroups'
 import {
   assessTestRisk,
   refreshMarketingDefects,
@@ -61,11 +107,17 @@ import {
   type DbStatus
 } from '@/api/database'
 import {
+  fetchBranchRequirement,
+  fetchBranchRequirementMappings,
   fetchBranchMatchedApps,
   fetchBranchScanState,
   fetchRecentBranches,
+  saveBranchRequirementMapping,
   fetchWorkspaceApps,
-  type BranchMatchedApp
+  type BranchRequirementMappingOption,
+  type BranchMatchedRequirement,
+  type BranchMatchedApp,
+  type BranchScanStats
 } from '@/api/workspace'
 import { buildSessionKbMarkdown, suggestKbFilename } from '@/utils/knowledgeExport'
 import { filterApps } from '@/utils/fuzzy'
@@ -79,6 +131,15 @@ import {
 import { applyQuestionParamsToSql } from '@/utils/sqlQuestionParams'
 import { highlightSqlToHtml } from '@/utils/sqlHighlight'
 import { loadSession, saveSession, type AgentProvider, type TestCaseWorkspaceTab } from '@/utils/session'
+import BranchMemoryInput from '@/components/BranchMemoryInput.vue'
+import {
+  findRememberedLifecycleId,
+  findRememberedRequirement,
+  loadBranchContextHistory,
+  rememberBranchContext,
+  saveBranchContextHistory,
+  type BranchMemoryOption
+} from '@/utils/branchContextHistory'
 import { CITY_ID_MAPPINGS, type CityIdMapping } from '@/data/cityIdMappings'
 import { MERCHANT_ID_MAPPINGS } from '@/data/merchantIdMappings'
 import {
@@ -108,8 +169,41 @@ const branchScanLoading = ref(false)
 const branchScanRefreshing = ref(false)
 const branchScanError = ref<string | null>(null)
 const branchScanInfo = ref('')
+const branchRequirementLoading = ref(false)
+const branchRequirementError = ref<string | null>(null)
+const branchMatchedRequirement = ref<BranchMatchedRequirement | null>(null)
+const branchRequirementMappings = ref<BranchRequirementMappingOption[]>([])
+const branchContextHistory = ref(loadBranchContextHistory())
+const branchRequirementMappingsLoading = ref(false)
+const branchRequirementMappingsError = ref<string | null>(null)
+const branchRequirementMappingSaving = ref(false)
+const branchRequirementMappingNotice = ref('')
+const executionMappedRequirementLoading = ref(false)
+const executionMappedRequirementError = ref<string | null>(null)
+
+type ExecutionMappedRequirement = {
+  storyId?: string
+  storyTitle?: string
+  storyName?: string
+  storyAutoNumber?: string
+  owner?: string
+  ownerName?: string
+  severity?: string
+  source?: string
+}
+
+const executionMappedRequirement = ref<ExecutionMappedRequirement | null>(null)
 let branchScanToken = 0
+let branchRequirementToken = 0
+const branchRequirementMappingRequests = new Set<string>()
 let branchScanPollTimer: ReturnType<typeof window.setTimeout> | undefined
+let networkWatchAutoProbeTimer: ReturnType<typeof window.setTimeout> | undefined
+let networkWatchEventSource: EventSource | undefined
+let networkWatchReconnectTimer: ReturnType<typeof window.setTimeout> | undefined
+let networkWatchEvidenceRefreshTimer: ReturnType<typeof window.setTimeout> | undefined
+let networkWatchLiveProbeTimer: ReturnType<typeof window.setTimeout> | undefined
+let networkWatchSuggestionRefreshTimer: ReturnType<typeof window.setTimeout> | undefined
+let networkWatchReportSelectionTimer: ReturnType<typeof window.setInterval> | undefined
 
 type ModelOption = {
   id: string
@@ -126,8 +220,7 @@ type ProviderOption = {
 const DEFAULT_AGENT_PROVIDER: AgentProvider = 'codex'
 const PROVIDER_MIGRATION_STORAGE_KEY = 'agent-analysis-ui.provider-default-migrated.v1'
 const CURSOR_MODEL_AUTO_MIGRATION_STORAGE_KEY = 'agent-analysis-ui.cursor-model-auto-migrated.v1'
-const FEISHU_DOC_LINKS_STORAGE_KEY = 'agent-analysis-ui.feishu-doc-links.v1'
-const FEISHU_DOC_SELECTED_STORAGE_KEY = 'agent-analysis-ui.feishu-doc-selected-url.v1'
+const CODEX_MODEL_56_MIGRATION_STORAGE_KEY = 'agent-analysis-ui.codex-model-56-migrated.v1'
 
 const providerOptions: ProviderOption[] = [
   { id: 'codex', label: 'Codex CLI', caption: '本机' },
@@ -143,8 +236,11 @@ const modelOptionsByProvider: Record<AgentProvider, ModelOption[]> = {
     { id: 'claude-opus-4.7', label: 'Claude Opus 4.7', caption: '深度推理' }
   ],
   codex: [
-    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', caption: '更快' },
-    { id: 'gpt-5.5', label: 'GPT-5.5', caption: '1M Medium' }
+    { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', caption: '最新旗舰' },
+    { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', caption: '日常均衡' },
+    { id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', caption: '快速低成本' },
+    { id: 'gpt-5.5', label: 'GPT-5.5', caption: '1M Medium' },
+    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', caption: '更快' }
   ]
 }
 
@@ -184,20 +280,36 @@ const testCollaborationContext = ref<TestCollaborationContext>({
 })
 /** 随分析提交，不落 localStorage */
 type QuestionAttachRow = { id: string; file: File }
+type QuestionDraft = { question: string; attachments: QuestionAttachRow[] }
 type HandledClipboardEvent = ClipboardEvent & { __questionImagesHandled?: boolean }
-type FeishuDocLink = {
-  id: string
-  url: string
-  title: string
-  displayName: string
-  createdAt: string
-  updatedAt: string
-}
 const questionAttachments = ref<QuestionAttachRow[]>([])
 const questionDragging = ref(false)
 const questionFileInputRef = ref<HTMLInputElement | null>(null)
-/** 底部工作区 Tab：生成 / 上传 / 执行 / 文档 / 知识库；none 为直接沟通（不套测试专用模板） */
+/** 底部工作区 Tab；none 为直接沟通（不套测试专用模板） */
 const testCaseTab = ref<TestCaseWorkspaceTab>('generate')
+const testCaseWorkspaceTabs: TestCaseWorkspaceTab[] = [
+  'generate',
+  'upload',
+  'execute',
+  'reports',
+  'data',
+  'recording',
+  'knowledge',
+  'monitor',
+  'defect',
+  'tools',
+  'none'
+]
+
+function createEmptyQuestionDraft(): QuestionDraft {
+  return { question: '', attachments: [] }
+}
+
+function createQuestionDrafts(): Record<TestCaseWorkspaceTab, QuestionDraft> {
+  return Object.fromEntries(testCaseWorkspaceTabs.map((tab) => [tab, createEmptyQuestionDraft()])) as Record<TestCaseWorkspaceTab, QuestionDraft>
+}
+
+const questionDrafts = ref<Record<TestCaseWorkspaceTab, QuestionDraft>>(createQuestionDrafts())
 const cityNameQuery = ref('')
 const cityIdQuery = ref('')
 const timestampNowMs = ref(Date.now())
@@ -206,24 +318,178 @@ const timestampCalendarMonth = ref(startOfMonth(new Date()))
 const timestampPickerOpen = ref(false)
 const timestampInput = ref('')
 const timestampInputUnit = ref<'auto' | 'seconds' | 'milliseconds'>('auto')
+const userGroupUserId = ref('')
+const userGroupLoading = ref(false)
+const userGroupError = ref<string | null>(null)
+const userGroupResult = ref<UserGroupValidationResult | null>(null)
+const userGroupResultSearch = ref('')
+const defectWorkspaceMode = ref<'query' | 'submit'>('query')
 let timestampClockTimer: ReturnType<typeof window.setInterval> | undefined
 
+function saveQuestionDraft(tab = testCaseTab.value) {
+  questionDrafts.value[tab] = {
+    question: question.value,
+    attachments: [...questionAttachments.value]
+  }
+}
+
+function restoreQuestionDraft(tab = testCaseTab.value) {
+  const draft = questionDrafts.value[tab] ?? createEmptyQuestionDraft()
+  question.value = draft.question
+  questionAttachments.value = [...draft.attachments]
+  questionDragging.value = false
+}
+
+async function loadServiceTestPreflight(refresh = false) {
+  serviceTestPreflightLoading.value = true
+  serviceTestPreflightError.value = ''
+  try {
+    serviceTestPreflight.value = await fetchServiceTestPreflight(refresh)
+  } catch (e) {
+    serviceTestPreflightError.value = e instanceof Error ? e.message : '服务端测试环境预检失败'
+  } finally {
+    serviceTestPreflightLoading.value = false
+  }
+}
+
+function switchTestCaseTab(tab: TestCaseWorkspaceTab) {
+  if (tab === testCaseTab.value) return
+  saveQuestionDraft(testCaseTab.value)
+  testCaseTab.value = tab
+  restoreQuestionDraft(tab)
+  applyCompletedTestcaseResultForActiveTab()
+}
+
 function toggleTestCaseTab(tab: Exclude<TestCaseWorkspaceTab, 'none'>) {
-  testCaseTab.value = testCaseTab.value === tab ? 'none' : tab
+  switchTestCaseTab(testCaseTab.value === tab ? 'none' : tab)
   if (testCaseTab.value === 'reports') void loadTestcaseReports()
-  if (testCaseTab.value === 'execute') void loadTestcaseCaseFiles()
+  if (testCaseTab.value === 'execute') {
+    void loadTestcaseCaseFiles()
+    void loadServiceTestPreflight()
+  }
   if (testCaseTab.value === 'upload') void loadAgileCaseUploadFiles()
   if (testCaseTab.value === 'monitor') void loadNetworkWatchDashboard()
+  if (testCaseTab.value === 'data' && !testDataRecipes.value.length) void loadTestDataRecipes()
+  if (testCaseTab.value !== 'none') void loadTestLifecycleStatus()
+  if (testCaseTab.value === 'defect') {
+    void loadBranchRequirementMappings()
+    void refreshExecutionMappedRequirement()
+  }
 }
 const loading = ref(false)
 const testcaseGenerateTask = ref<TestcaseExecuteTaskState | null>(null)
 const testcaseExecuteTask = ref<TestcaseExecuteTaskState | null>(null)
+const testDataTask = ref<TestDataTaskState | null>(null)
+const testDataRecipes = ref<TestDataRecipe[]>([])
+const testDataActionBusy = ref(false)
+const testDataExecuteConfirmed = ref(false)
+const testDataExecuteNote = ref('')
+const serviceTestEngine = ref<'service-agent' | 'legacy'>('service-agent')
+const serviceTestEnvironment = ref<'sit' | 'uat' | 'prod'>('sit')
+const testDataEnvironmentOptions = ['sit', 'uat', 'prod'] as const
+const serviceTestPreflight = ref<ServiceTestPreflight | null>(null)
+const serviceTestPreflightLoading = ref(false)
+const serviceTestPreflightError = ref('')
+const testLifecycleStatus = ref<TestLifecycleStatus | null>(null)
+const testLifecycleLoading = ref(false)
+const serviceTestResumeNote = ref('')
+const serviceTestResumeBusy = ref(false)
 const testcaseGeneratePromptEcho = ref('')
 const testcaseExecutePromptEcho = ref('')
+const testDataPromptEcho = ref('')
 const taskProgressNow = ref(Date.now())
 let testcaseGeneratePollTimer: ReturnType<typeof window.setTimeout> | undefined
 let testcaseExecutePollTimer: ReturnType<typeof window.setTimeout> | undefined
+let testDataPollTimer: ReturnType<typeof window.setTimeout> | undefined
 let taskProgressClockTimer: ReturnType<typeof window.setInterval> | undefined
+const TEST_LIFECYCLE_STATUS_CACHE_MS = 1_000
+let testLifecycleStatusLoadedAt = 0
+let testLifecycleStatusPromise: Promise<TestLifecycleStatus> | null = null
+let testLifecycleStatusRequestId = 0
+
+async function loadTestDataRecipes() {
+  try {
+    testDataRecipes.value = await fetchTestDataRecipes()
+  } catch {
+    testDataRecipes.value = []
+  }
+}
+
+function selectTestDataRecipe(recipe: TestDataRecipe) {
+  question.value = `${serviceTestEnvironment.value.toUpperCase()}，${recipe.prompt}`
+  testDataTask.value = null
+  testDataExecuteConfirmed.value = false
+  error.value = null
+  notice.value = null
+}
+
+function testDataPreviewBody(body: unknown): string {
+  if (body === null || body === undefined) return '-'
+  try {
+    return JSON.stringify(body, null, 2)
+  } catch {
+    return String(body)
+  }
+}
+
+async function loadTestLifecycleStatus(refresh = false): Promise<TestLifecycleStatus | null> {
+  if (
+    !refresh &&
+    testLifecycleStatus.value &&
+    Date.now() - testLifecycleStatusLoadedAt < TEST_LIFECYCLE_STATUS_CACHE_MS
+  ) {
+    return testLifecycleStatus.value
+  }
+  if (!refresh && testLifecycleStatusPromise) {
+    try {
+      return await testLifecycleStatusPromise
+    } catch {
+      return null
+    }
+  }
+  testLifecycleLoading.value = true
+  const requestId = ++testLifecycleStatusRequestId
+  const request = fetchTestLifecycleStatus(refresh)
+  testLifecycleStatusPromise = request
+  try {
+    const status = await request
+    if (requestId === testLifecycleStatusRequestId) {
+      testLifecycleStatus.value = status
+      testLifecycleStatusLoadedAt = Date.now()
+    }
+    return status
+  } catch {
+    if (requestId === testLifecycleStatusRequestId) {
+      testLifecycleStatus.value = null
+      testLifecycleStatusLoadedAt = 0
+    }
+    return null
+  } finally {
+    if (testLifecycleStatusPromise === request) {
+      testLifecycleStatusPromise = null
+      testLifecycleLoading.value = false
+    }
+  }
+}
+
+function combinedLifecycleStatus(...values: TestLifecycleStageStatus[]): TestLifecycleStageStatus {
+  if (values.includes('blocked')) return 'blocked'
+  if (values.includes('running')) return 'running'
+  if (values.every((value) => value === 'complete' || value === 'skipped')) return 'complete'
+  return 'pending'
+}
+
+const lifecycleStageItems = computed(() => {
+  const stages = testLifecycleStatus.value?.context?.stages
+  if (!stages) return []
+  return [
+    { key: 'context', label: '上下文', status: stages.context },
+    { key: 'cases', label: '用例', status: stages.caseDesign },
+    { key: 'execution', label: '执行', status: combinedLifecycleStatus(stages.data, stages.execution) },
+    { key: 'evidence', label: '证据', status: stages.evidence },
+    { key: 'closure', label: '缺陷/报告', status: combinedLifecycleStatus(stages.defects, stages.report) }
+  ]
+})
 const chatLoading = ref(false)
 const error = ref<string | null>(null)
 const chatError = ref<string | null>(null)
@@ -249,13 +515,6 @@ const knowledgeIngestWriting = ref(false)
 const knowledgeIngestWriteState = ref<'idle' | 'writing' | 'written' | 'duplicate' | 'error'>('idle')
 const knowledgeWorkspaceMode = ref<'reuse' | 'ingest'>('reuse')
 const chatMessages = ref<ChatMessage[]>([])
-const feishuDocLinks = ref<FeishuDocLink[]>(loadFeishuDocLinks())
-const selectedFeishuDocUrl = ref(loadSelectedFeishuDocUrl())
-if (selectedFeishuDocUrl.value && !feishuDocLinks.value.some((item) => normalizeDocUrl(item.url) === selectedFeishuDocUrl.value)) {
-  selectedFeishuDocUrl.value = ''
-}
-const editingFeishuDocLinkId = ref('')
-const editingFeishuDocLinkName = ref('')
 const testcaseReports = ref<TestcaseReportFile[]>([])
 const testcaseCaseFiles = ref<TestcaseReportFile[]>([])
 const selectedTestcaseCaseName = ref('')
@@ -274,8 +533,13 @@ const agileUploadError = ref<string | null>(null)
 const agileUploadResult = ref<AgileUploadResponse | null>(null)
 const networkWatchHealth = ref<NetworkWatchHealth | null>(null)
 const networkWatchCandidates = ref<NetworkWatchCandidate[]>([])
+const networkWatchFindings = ref<NetworkWatchFinding[]>([])
 const networkWatchDrafts = ref<NetworkWatchDraft[]>([])
 const networkWatchSubmitted = ref<NetworkWatchSubmitted[]>([])
+const networkWatchCaseSuggestions = ref<NetworkWatchCaseSuggestion[]>([])
+const networkWatchCaseSuggestionEventCount = ref(0)
+const networkWatchAutoContextStatus = ref<NetworkWatchAutoContextStatus | null>(null)
+const networkWatchCaseSuggestionLoading = ref(false)
 const networkWatchLoading = ref(false)
 const networkWatchError = ref<string | null>(null)
 const networkWatchLaunchUrl = ref('https://example.com')
@@ -283,6 +547,28 @@ const networkWatchLaunchMessage = ref<string | null>(null)
 const networkWatchLaunching = ref(false)
 const networkWatchDraftActionId = ref<string | null>(null)
 const networkWatchDraftActionKind = ref<'confirm' | 'submit' | null>(null)
+const testcaseMonitorIndex = ref<TestcaseMonitorIndex | null>(null)
+const requirementCaseMap = ref<RequirementCaseMap | null>(null)
+const currentNetworkWatchExecution = ref<NetworkWatchExecution | null>(null)
+const networkWatchEvidence = ref<NetworkWatchExecutionEvidence | null>(null)
+const networkWatchFeedback = ref('')
+const networkWatchFeedbackBusy = ref(false)
+const networkWatchFeedbackAnalysis = ref<NetworkWatchIssueAnalysis | null>(null)
+const networkWatchFeedbackExecutionId = ref('')
+const selectedMonitorReportName = ref('')
+const selectedMonitorCaseKey = ref('')
+const selectedMonitorStepId = ref('')
+const monitorCaseSearch = ref('')
+const monitorTesterUserId = ref('')
+const lastAppliedMonitorReportSelectionAt = ref('')
+const networkWatchExecutionBusy = ref(false)
+const networkWatchStepBusy = ref(false)
+const networkWatchIndexRefreshing = ref(false)
+const networkWatchDbProbeRunning = ref(false)
+const networkWatchProbeReason = ref('')
+const networkWatchLastProbeReason = ref('')
+const networkWatchLastProbeAt = ref('')
+const networkWatchLastProbeExecutionId = ref('')
 
 type SqlRunMeta = NonNullable<DbRunSelectResult['meta']>
 
@@ -325,216 +611,8 @@ const dbTableOpen = ref(false)
 /** 首次从 localStorage 恢复快照前勿写入，避免空状态覆盖历史 */
 const skipSessionPersist = ref(true)
 
-function loadFeishuDocLinks(): FeishuDocLink[] {
-  try {
-    const raw = localStorage.getItem(FEISHU_DOC_LINKS_STORAGE_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    return parsed
-      .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-      .map((x) => ({
-        id: typeof x.id === 'string' ? x.id : '',
-        url: typeof x.url === 'string' ? x.url : '',
-        title: typeof x.title === 'string' ? x.title : '',
-        displayName: typeof x.displayName === 'string' ? x.displayName : '',
-        createdAt: typeof x.createdAt === 'string' ? x.createdAt : '',
-        updatedAt: typeof x.updatedAt === 'string' ? x.updatedAt : ''
-      }))
-      .filter((x) => x.id && x.url)
-      .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
-      .slice(0, 80)
-  } catch {
-    return []
-  }
-}
-
-function loadSelectedFeishuDocUrl(): string {
-  try {
-    const url = normalizeDocUrl(localStorage.getItem(FEISHU_DOC_SELECTED_STORAGE_KEY) || '')
-    return isFeishuDocUrl(url) ? url : ''
-  } catch {
-    return ''
-  }
-}
-
-function saveFeishuDocLinks() {
-  try {
-    localStorage.setItem(FEISHU_DOC_LINKS_STORAGE_KEY, JSON.stringify(feishuDocLinks.value))
-  } catch {
-    /* localStorage 配额或隐私模式 */
-  }
-}
-
-function saveSelectedFeishuDocUrl() {
-  try {
-    if (selectedFeishuDocUrl.value) {
-      localStorage.setItem(FEISHU_DOC_SELECTED_STORAGE_KEY, selectedFeishuDocUrl.value)
-    } else {
-      localStorage.removeItem(FEISHU_DOC_SELECTED_STORAGE_KEY)
-    }
-  } catch {
-    /* localStorage 配额或隐私模式 */
-  }
-}
-
-function isFeishuDocUrl(url: string): boolean {
-  try {
-    const u = new URL(url)
-    return /(?:feishu|larksuite)\.cn$/i.test(u.hostname) && /\/(?:docx?|wiki|mindnotes|sheets|base)\//i.test(u.pathname)
-  } catch {
-    return false
-  }
-}
-
-function normalizeDocUrl(url: string): string {
-  try {
-    const u = new URL(url)
-    u.hash = ''
-    return u.toString()
-  } catch {
-    return url
-  }
-}
-
-function extractFeishuDocLinks(text: string): Array<{ url: string; title: string }> {
-  const found = new Map<string, { url: string; title: string }>()
-  const markdownLinkPattern = /\[([^\]]{1,120})\]\((https?:\/\/[^\s)]+)\)/g
-  for (const match of text.matchAll(markdownLinkPattern)) {
-    const title = (match[1] || '').trim()
-    const url = normalizeDocUrl((match[2] || '').trim())
-    if (isFeishuDocUrl(url)) found.set(url, { url, title })
-  }
-
-  const urlPattern = /https?:\/\/[^\s<>"'，。；、)]+/g
-  for (const match of text.matchAll(urlPattern)) {
-    const url = normalizeDocUrl((match[0] || '').trim())
-    if (isFeishuDocUrl(url) && !found.has(url)) found.set(url, { url, title: '' })
-  }
-
-  const titleMatch = text.match(/(?:文档标题|标题|文档名称)[:：]\s*([^\n\r]{1,80})/)
-  const fallbackTitle = titleMatch?.[1]?.trim() || ''
-  return [...found.values()].map((item) => ({
-    ...item,
-    title: item.title || fallbackTitle || '飞书文档'
-  }))
-}
-
-function rememberFeishuDocLinks(text: string) {
-  const links = extractFeishuDocLinks(text)
-  if (!links.length) return
-  const now = new Date().toISOString()
-  const byUrl = new Map(feishuDocLinks.value.map((item) => [item.url, item]))
-  for (const link of links) {
-    const existing = byUrl.get(link.url)
-    if (existing) {
-      existing.title = link.title || existing.title
-      existing.displayName = existing.displayName || link.title || existing.title || '飞书文档'
-      existing.updatedAt = now
-      continue
-    }
-    byUrl.set(link.url, {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-      url: link.url,
-      title: link.title,
-      displayName: link.title || '飞书文档',
-      createdAt: now,
-      updatedAt: now
-    })
-  }
-  feishuDocLinks.value = [...byUrl.values()]
-    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
-    .slice(0, 80)
-  saveFeishuDocLinks()
-}
-
-function rememberFeishuDocLink(link: { url: string; title?: string }) {
-  const url = normalizeDocUrl(link.url.trim())
-  if (!isFeishuDocUrl(url)) return
-  const title = link.title?.trim() || '飞书文档'
-  const now = new Date().toISOString()
-  const existing = feishuDocLinks.value.find((item) => item.url === url)
-  if (existing) {
-    feishuDocLinks.value = feishuDocLinks.value.map((item) =>
-      item.url === url
-        ? {
-            ...item,
-            title: title || item.title,
-            displayName: item.displayName || title || item.title || '飞书文档',
-            updatedAt: now
-          }
-        : item
-    )
-  } else {
-    feishuDocLinks.value = [
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-        url,
-        title,
-        displayName: title,
-        createdAt: now,
-        updatedAt: now
-      },
-      ...feishuDocLinks.value
-    ]
-  }
-  feishuDocLinks.value = feishuDocLinks.value
-    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
-    .slice(0, 80)
-  saveFeishuDocLinks()
-  selectedFeishuDocUrl.value = url
-  saveSelectedFeishuDocUrl()
-}
-
-function selectFeishuDocLink(doc: FeishuDocLink) {
-  const url = normalizeDocUrl(doc.url)
-  selectedFeishuDocUrl.value = selectedFeishuDocUrl.value === url ? '' : url
-  saveSelectedFeishuDocUrl()
-}
-
-function isSelectedFeishuDoc(doc: FeishuDocLink): boolean {
-  return Boolean(selectedFeishuDocUrl.value && normalizeDocUrl(doc.url) === selectedFeishuDocUrl.value)
-}
-
-function renameFeishuDocLink(id: string, value: string) {
-  const name = value.trim()
-  feishuDocLinks.value = feishuDocLinks.value.map((item) =>
-    item.id === id
-      ? { ...item, displayName: name || item.title || '飞书文档', updatedAt: new Date().toISOString() }
-      : item
-  )
-  saveFeishuDocLinks()
-}
-
-function startRenameFeishuDocLink(doc: FeishuDocLink) {
-  editingFeishuDocLinkId.value = doc.id
-  editingFeishuDocLinkName.value = doc.displayName || doc.title || '飞书文档'
-}
-
-function finishRenameFeishuDocLink(id: string) {
-  if (editingFeishuDocLinkId.value !== id) return
-  renameFeishuDocLink(id, editingFeishuDocLinkName.value)
-  editingFeishuDocLinkId.value = ''
-  editingFeishuDocLinkName.value = ''
-}
-
-function cancelRenameFeishuDocLink() {
-  editingFeishuDocLinkId.value = ''
-  editingFeishuDocLinkName.value = ''
-}
-
-function removeFeishuDocLink(id: string) {
-  if (editingFeishuDocLinkId.value === id) cancelRenameFeishuDocLink()
-  const removed = feishuDocLinks.value.find((item) => item.id === id)
-  feishuDocLinks.value = feishuDocLinks.value.filter((item) => item.id !== id)
-  if (removed && selectedFeishuDocUrl.value === normalizeDocUrl(removed.url)) {
-    selectedFeishuDocUrl.value = ''
-    saveSelectedFeishuDocUrl()
-  }
-  saveFeishuDocLinks()
-}
-
 function flushSessionToStorage() {
+  saveQuestionDraft()
   saveSession({
     appChosen: appChosen.value,
     branch: branch.value,
@@ -558,15 +636,12 @@ function flushSessionToStorage() {
   })
 }
 
-function shouldMigrateSavedProviderToCodex(provider: AgentProvider | undefined): boolean {
-  if (provider !== 'cursor') return false
-  try {
-    if (localStorage.getItem(PROVIDER_MIGRATION_STORAGE_KEY) === 'done') return false
-    localStorage.setItem(PROVIDER_MIGRATION_STORAGE_KEY, 'done')
-    return true
-  } catch {
-    return true
-  }
+function shouldMigrateSavedProviderToCodex(_provider: AgentProvider | undefined): boolean {
+  return false
+}
+
+function shouldRollbackSavedProviderToCursor(provider: AgentProvider | undefined): boolean {
+  return false
 }
 
 function shouldMigrateSavedCursorModelToAuto(provider: AgentProvider | undefined, modelId?: string): boolean {
@@ -579,6 +654,21 @@ function shouldMigrateSavedCursorModelToAuto(provider: AgentProvider | undefined
   } catch {
     return true
   }
+}
+
+function shouldMigrateSavedCodexModelTo56(provider: AgentProvider | undefined, modelId?: string): boolean {
+  if (provider !== 'codex' || (modelId !== 'gpt-5.5' && modelId !== 'gpt-5.3-codex')) return false
+  try {
+    if (localStorage.getItem(CODEX_MODEL_56_MIGRATION_STORAGE_KEY) === 'done') return false
+    localStorage.setItem(CODEX_MODEL_56_MIGRATION_STORAGE_KEY, 'done')
+    return true
+  } catch {
+    return true
+  }
+}
+
+function resolveRestoredModelId(provider: AgentProvider, modelId?: string): string {
+  return modelId ? resolveModelId(provider, modelId) : modelOptionsByProvider[provider][0].id
 }
 
 function providerDisplayLabel(provider?: AgentProvider): string {
@@ -604,6 +694,11 @@ const scanBranchMatchedAppsDebounced = debounce(() => {
   if (skipSessionPersist.value) return
   void scanBranchMatchedApps()
 }, 650)
+
+const scanBranchRequirementDebounced = debounce(() => {
+  if (skipSessionPersist.value) return
+  void scanBranchRequirement()
+}, 450)
 
 /** 去掉段首已有编号，避免与界面自动序号叠成「1. 1.」 */
 function stripLeadingSectionMarker(s: string): string {
@@ -768,7 +863,14 @@ const showSqlForActiveTurn = computed(
   () => sqlBlocks.value.length > 0 && (conversationTurns.value.length <= 1 || resolvedTurnIndex.value === 0)
 )
 
-const hasDisplayedConclusion = computed(() => Boolean(displayedAssistant.value.trim()) || loading.value)
+const hasDisplayedConclusion = computed(
+  () =>
+    Boolean(displayedAssistant.value.trim()) ||
+    loading.value ||
+    testcaseGenerateTask.value?.status === 'running' ||
+    testcaseExecuteTask.value?.status === 'running' ||
+    testDataTask.value?.status === 'running'
+)
 
 const analysisDisplaySections = computed((): AnalysisDisplaySection[] =>
   splitAnalysisIntoSections(displayedAssistant.value).map((s) => ({
@@ -960,6 +1062,15 @@ watch(testCaseTab, (tab) => {
   if (tab === 'execute') void loadTestcaseCaseFiles()
   if (tab === 'upload') void loadAgileCaseUploadFiles()
   if (tab === 'monitor') void loadNetworkWatchDashboard()
+  if (tab !== 'monitor') stopNetworkWatchAutoProbe()
+  if (tab !== 'monitor') stopNetworkWatchLiveEvents()
+  if (tab !== 'monitor') stopNetworkWatchReportSelectionPolling()
+})
+watch(selectedMonitorCaseKey, () => {
+  selectedMonitorStepId.value = selectedMonitorCase.value?.steps?.[0]?.id || ''
+})
+watch(currentNetworkWatchExecution, (execution) => {
+  if (execution?.currentStepId) selectedMonitorStepId.value = execution.currentStepId
 })
 watch(sqlBlocks, persistDebounced, { deep: true })
 watch(chatMessages, persistDebounced, { deep: true })
@@ -1002,7 +1113,13 @@ watch(
   },
   { deep: true }
 )
-watch(question, persistDebounced)
+watch(question, () => {
+  saveQuestionDraft()
+  persistDebounced()
+})
+watch(questionAttachments, () => {
+  saveQuestionDraft()
+})
 watch(generatePrdLink, persistDebounced)
 watch(generateTechDocLink, persistDebounced)
 watch(testCollaborationContext, persistDebounced, { deep: true })
@@ -1012,17 +1129,27 @@ watch(
   [backendBranch, frontendBranch],
   () => {
     branchScanToken += 1
+    branchRequirementToken += 1
     branchScanError.value = null
     branchScanInfo.value = ''
+    branchRequirementError.value = null
     if (!branchScanReady.value) {
       branchMatchedApps.value = []
+      branchMatchedRequirement.value = null
       branchScanLoading.value = false
       branchScanRefreshing.value = false
+      branchRequirementLoading.value = false
       stopBranchScanPolling()
       persistDebounced()
       return
     }
+    branchMatchedRequirement.value = findRememberedRequirement(
+      branchContextHistory.value,
+      backendBranch.value,
+      frontendBranch.value
+    )
     scanBranchMatchedAppsDebounced()
+    scanBranchRequirementDebounced()
   }
 )
 
@@ -1033,9 +1160,11 @@ const questionPlaceholder = computed(() => {
     case 'upload':
       return '从 /Users/wangchengjun/Desktop/beifen/测试用例 选择文件并上传到 Agile。'
     case 'execute':
-      return '说明要跑的用例范围、环境（sit/uat）、命令入口、标签/套件筛选、报告路径…'
+      return '补充环境说明、命令入口、必要测试数据或报告备注；系统会执行全部输入用例…'
     case 'reports':
       return '测试用例 HTML 报告列表模式：点击上方链接查看文件，或刷新目录…'
+    case 'data':
+      return '描述要构造的业务对象、数据数量、时间范围、前置状态、成功标准和清理要求；当前 US、分支、用例数据配方和知识库会自动带入…'
     case 'recording':
       return '补充业务场景、输入源（Whistle / HAR / ADB / Charles）、关注 host、目标环境（sit/uat）或已有链路…'
     case 'knowledge':
@@ -1046,10 +1175,8 @@ const questionPlaceholder = computed(() => {
       return '实时监测模式：在上方面板查看代理、浏览器、候选事故和草稿；该模式不走普通 Agent 对话。'
     case 'defect':
       return '描述缺陷现象 + 真实操作用户信息即可；建议带上环境、账号/用户ID、门店、操作时间、traceId/截图。定级、负责人、证据、复现和修复建议由 Agent 自动整理。'
-    case 'doc':
-      return '持续输入要沉淀到飞书文档的数字、图片、文字、ID、结论或目标文档线索；默认优先整理成清晰表格。'
     case 'tools':
-      return '小工具模式：当前提供时间戳转换、城市名与城市 ID 互查。'
+      return '小工具模式：当前提供 SIT/UAT 用户分群校验、时间戳转换、城市名与城市 ID 互查。'
     case 'none':
       return '直接描述问题或任务，按你的意图与 Agent 沟通；可配合附件…'
     default:
@@ -1079,21 +1206,91 @@ const selectedModel = computed(
 const selectedProviderOption = computed(
   () => providerOptions.find((p) => p.id === selectedProvider.value) ?? providerOptions[0]
 )
+const monitorReportOptions = computed(() => testcaseMonitorIndex.value?.reports || [])
+const selectedMonitorReport = computed(
+  () => monitorReportOptions.value.find((report) => report.fileName === selectedMonitorReportName.value) || null
+)
+const allMonitorCaseOptions = computed(() =>
+  monitorReportOptions.value.flatMap((report) =>
+    report.cases.map((item) => ({
+      key: `${item.fileName}::${item.id}`,
+      label: `${item.id} ${item.title}`,
+      case: item
+    }))
+  )
+)
+const monitorCaseOptions = computed(() => {
+  if (!selectedMonitorReport.value) return []
+  return allMonitorCaseOptions.value.filter((item) => item.case.fileName === selectedMonitorReport.value?.fileName)
+})
+const visibleMonitorReportOptions = computed(() => {
+  const keyword = monitorCaseSearch.value.trim().toLowerCase()
+  if (!keyword) return monitorReportOptions.value
+  return monitorReportOptions.value.filter((report) => {
+    return [
+      report.fileName,
+      report.requirementId,
+      report.requirementTitle,
+      ...(report.cases || []).map((item) => `${item.id} ${item.title} ${item.priority || ''} ${item.layer || ''}`)
+    ].filter(Boolean).join('\n').toLowerCase().includes(keyword)
+  })
+})
+const selectedMonitorCase = computed<TestcaseMonitorCase | null>(
+  () => allMonitorCaseOptions.value.find((item) => item.key === selectedMonitorCaseKey.value)?.case || null
+)
+const selectedMonitorStepOptions = computed(() => selectedMonitorCase.value?.steps || [])
+const selectedMonitorStep = computed(
+  () => selectedMonitorStepOptions.value.find((item) => item.id === selectedMonitorStepId.value) || selectedMonitorStepOptions.value[0] || null
+)
+const currentMonitorExecutionStepOptions = computed(() => currentNetworkWatchExecution.value?.steps || [])
 
 const hasConversation = computed(() => chatMessages.value.length > 0)
+const testcaseGenerateRunning = computed(() => testcaseGenerateTask.value?.status === 'running')
+const testcaseExecuteRunning = computed(() => testcaseExecuteTask.value?.status === 'running')
+const testDataRunning = computed(() => testDataTask.value?.status === 'running')
+const activeAnalysisLoading = computed(
+  () =>
+    loading.value ||
+    (testCaseTab.value === 'generate' && testcaseGenerateRunning.value) ||
+    (testCaseTab.value === 'execute' && testcaseExecuteRunning.value) ||
+    (testCaseTab.value === 'data' && testDataRunning.value)
+)
+const currentPrimaryBusy = computed(() => {
+  if (chatLoading.value || serviceTestResumeBusy.value) return true
+  if (testCaseTab.value === 'generate') return testcaseGenerateRunning.value || loading.value
+  if (testCaseTab.value === 'execute') return testcaseExecuteRunning.value || testcaseCaseFilesLoading.value || loading.value
+  if (testCaseTab.value === 'data') return testDataRunning.value || testDataActionBusy.value
+  if (testCaseTab.value === 'reports') return testcaseReportsLoading.value
+  if (testCaseTab.value === 'upload') return agileUploadFilesLoading.value || agileUploadLoading.value
+  if (testCaseTab.value === 'monitor') return networkWatchLoading.value || networkWatchLaunching.value
+  if (testCaseTab.value === 'knowledge' && knowledgeWorkspaceMode.value === 'ingest') {
+    return knowledgeIngestLoading.value || knowledgeIngestWriting.value
+  }
+  return loading.value
+})
+const currentPrimarySpinner = computed(() =>
+  currentPrimaryBusy.value && testCaseTab.value !== 'tools'
+)
 function formatKbScore(score?: number): string {
   if (typeof score !== 'number' || Number.isNaN(score)) return '-'
   return `${Math.round(score * 100)}%`
 }
 const sendMainLabel = computed(() => {
-  if (testCaseTab.value === 'generate') return loading.value ? '生成中…' : '生成测试用例'
+  if (testCaseTab.value === 'generate') return testcaseGenerateRunning.value ? '生成中…' : '生成测试用例'
   if (testCaseTab.value === 'reports') return testcaseReportsLoading.value ? '刷新中…' : '刷新列表'
   if (testCaseTab.value === 'upload') return agileUploadLoading.value ? '上传中…' : '上传到 Agile'
+  if (testCaseTab.value === 'execute' && testcaseExecuteRunning.value) return '执行中…'
+  if (testCaseTab.value === 'execute' && testcaseExecuteTask.value?.status === 'awaiting_confirmation') return '等待确认'
   if (testCaseTab.value === 'execute' && testcaseCaseFilesLoading.value) return '读取用例中…'
+  if (testCaseTab.value === 'execute') return serviceTestEngine.value === 'service-agent' ? '开始全量服务端测试' : '执行静态分析'
+  if (testCaseTab.value === 'data') return testDataRunning.value ? '规划中…' : '生成造数计划'
   if (testCaseTab.value === 'recording') return loading.value ? '录制中…' : '开始脚本录制'
   if (testCaseTab.value === 'monitor') return networkWatchLoading.value ? '刷新中…' : '刷新监测面板'
-  if (testCaseTab.value === 'defect') return loading.value ? '提交中…' : '提交缺陷到飞书'
-  if (testCaseTab.value === 'doc') return loading.value ? '生成中…' : '生成飞书文档'
+  if (testCaseTab.value === 'defect') {
+    return defectWorkspaceMode.value === 'submit'
+      ? loading.value ? '提交中…' : '提交缺陷到飞书'
+      : loading.value ? '查询中…' : '查询缺陷线索'
+  }
   if (testCaseTab.value === 'tools') return '小工具'
   if (testCaseTab.value === 'knowledge' && knowledgeWorkspaceMode.value === 'ingest') {
     return knowledgeIngestLoading.value ? '识别中…' : knowledgeIngestPreview.value ? '刷新预览' : '识别归属'
@@ -1102,37 +1299,82 @@ const sendMainLabel = computed(() => {
   return loading.value ? '分析中…' : '调用 Agent 分析'
 })
 const sendMainTitle = computed(() => {
-  if (testCaseTab.value === 'generate') return loading.value ? '正在生成测试用例' : '根据 PRD、技术文档和补充说明生成测试用例'
+  if (testCaseTab.value === 'generate') return testcaseGenerateRunning.value ? '正在生成测试用例' : '根据 PRD、技术文档和补充说明生成测试用例'
   if (testCaseTab.value === 'reports') return '刷新测试用例报告列表'
   if (testCaseTab.value === 'upload') return '上传选中的测试用例文件到 Agile'
+  if (testCaseTab.value === 'execute' && testcaseExecuteRunning.value) return '正在执行服务端测试'
   if (testCaseTab.value === 'execute' && testcaseCaseFilesLoading.value) return '正在读取 Markdown 测试用例'
+  if (testCaseTab.value === 'execute') return serviceTestEngine.value === 'service-agent' ? '执行全部服务端用例，冒烟子集单独计算提测门禁' : '使用旧版并行静态分析引擎'
+  if (testCaseTab.value === 'data') return '聚合当前测试上下文并执行无副作用的测试造数 dry-run'
   if (testCaseTab.value === 'recording') return '通过 metersphere-automation skill 执行脚本录制并生成 MeterSphere 场景'
   if (testCaseTab.value === 'monitor') return '刷新实时监测面板'
-  if (testCaseTab.value === 'defect') return '通过 feishu-defect-creator skill 提交飞书项目缺陷'
-  if (testCaseTab.value === 'doc') return '直连 lark-cli docs 创建或更新飞书文档，不走 Agent 分析'
+  if (testCaseTab.value === 'defect') {
+    return defectWorkspaceMode.value === 'submit'
+      ? '通过 feishu-defect-creator skill 提交飞书项目缺陷'
+      : '查询历史缺陷、风险线索和当前问题上下文，不创建飞书缺陷'
+  }
   if (testCaseTab.value === 'tools') return '小工具模式无需调用 Agent'
   if (testCaseTab.value === 'knowledge' && knowledgeWorkspaceMode.value === 'ingest') return '自动识别知识类型、目标笔记和写入方式，先预览再确认'
   if (testCaseTab.value === 'knowledge') return loading.value ? '正在匹配知识库' : '优先复用知识库，未命中再调用 Agent'
   return loading.value ? '分析中' : '调用 Agent 分析'
 })
 const analysisLoadingTitle = computed(() => {
-  if (testcaseGenerateTask.value) return '正在生成测试用例…'
-  if (testcaseExecuteTask.value) return '正在执行测试用例分析…'
-  if (testCaseTab.value === 'doc') return '正在创建飞书文档…'
+  if (testCaseTab.value === 'generate') {
+    if (!testcaseGenerateRunning.value || !testcaseGenerateTask.value) return '正在准备测试用例…'
+    if (testcaseGenerateTask.value.stage === 'rendering') return '正在渲染测试用例产物…'
+    if (testcaseGenerateTask.value.stage === 'validating') return '正在校验测试用例完整性…'
+    if (testcaseGenerateTask.value.stage === 'source-invalid') return '结构化用例源需要修正…'
+    if (testcaseGenerateTask.value.stage === 'artifact-invalid') return '渲染产物未通过门禁…'
+    if (testcaseGenerateTask.value.stage === 'early-gate') return '正在检查测试用例模板…'
+    if (testcaseGenerateTask.value.stage === 'publishing') return '正在发布测试用例…'
+    return '正在生成测试用例…'
+  }
+  if (testCaseTab.value === 'execute' && testcaseExecuteRunning.value && testcaseExecuteTask.value) return '正在执行服务端测试…'
+  if (testCaseTab.value === 'data' && testDataRunning.value) return '正在生成测试造数计划…'
   return '正在生成分析结论…'
 })
 const analysisLoadingSubtitle = computed(() => {
-  if (testcaseGenerateTask.value) {
+  if (testCaseTab.value === 'generate' && (!testcaseGenerateRunning.value || !testcaseGenerateTask.value)) {
+    return '正在读取需求材料并创建生成任务。'
+  }
+  if (testCaseTab.value === 'generate' && testcaseGenerateTask.value) {
     const elapsed = formatElapsedDuration(taskProgressNow.value - (testcaseGenerateTask.value.createdAt || Date.now()))
     const message = testcaseGenerateTask.value.message || '正在调用完整 autocase 生成链路，完成后会展示生成文件。'
-    return `已耗时 ${elapsed} · ${message}`
+    const stageLabel = testcaseGenerateStageLabel(testcaseGenerateTask.value.stage)
+    return `已耗时 ${elapsed} · ${stageLabel} · ${message}`
   }
-  if (testcaseExecuteTask.value) return testcaseExecuteProgressText.value
-  if (testCaseTab.value === 'doc') return '正在直连 lark-cli docs，不调用 Agent。'
+  if (testCaseTab.value === 'execute' && testcaseExecuteRunning.value && testcaseExecuteTask.value) return testcaseExecuteProgressText.value
+  if (testCaseTab.value === 'data' && testDataRunning.value && testDataTask.value) {
+    const elapsed = formatElapsedDuration(taskProgressNow.value - (testDataTask.value.createdAt || Date.now()))
+    return `已耗时 ${elapsed} · ${testDataStageLabel(testDataTask.value.stage)} · ${testDataTask.value.message}`
+  }
   return '请稍候，正在调用 Agent。'
 })
 const branchMatchedAppsVisible = computed(() => branchMatchedApps.value.slice(0, 80))
 const branchScanReady = computed(() => Boolean(backendBranch.value.trim() || frontendBranch.value.trim()))
+
+function formatBranchScanStats(stats: BranchScanStats | null | undefined, matchedCount = branchMatchedApps.value.length): string {
+  if (!stats) return ''
+  const parts = [`已扫描 ${stats.scanned ?? 0} 个仓库`, `匹配 ${matchedCount} 个应用`]
+  if (stats.fetched) parts.push(`新增同步 ${stats.fetched} 个仓库`)
+  if (stats.skippedByDeadline) parts.push(`${stats.skippedByDeadline} 个仓库超时未完成`)
+  if (stats.failed) parts.push(`${stats.failed} 个仓库未命中目标分支或拉取失败`)
+  if (stats.nearMissApps?.length) {
+    const hints = stats.nearMissApps
+      .slice(0, 3)
+      .map((item) => `${item.app || '未知应用'} 有相近分支 ${item.candidates?.slice(0, 2).join(' / ') || ''}`.trim())
+      .filter(Boolean)
+    if (hints.length) parts.push(`疑似分支名不一致：${hints.join('；')}`)
+  }
+  if (stats.failedApps?.length && !stats.nearMissApps?.length) {
+    const failed = stats.failedApps
+      .slice(0, 3)
+      .map((item) => `${item.app || '未知应用'}：${item.error || '同步失败'}`)
+      .join('；')
+    if (failed) parts.push(`未命中原因：${failed}`)
+  }
+  return `${parts.join('，')}。`
+}
 
 type AutoRiskSignal = {
   key: string
@@ -1162,7 +1404,7 @@ function sourceTextForRiskInference(): string {
     question.value,
     generatePrdLink.value,
     generateTechDocLink.value,
-    branchMatchedApps.value.map((item) => `${item.app} ${item.backendBranch || ''} ${item.frontendBranch || ''}`).join('\n'),
+    branchMatchedApps.value.map(branchAppContextText).join('\n'),
     appChosen.value
   ].filter(Boolean).join('\n')
 }
@@ -1258,6 +1500,152 @@ const contextModeText = computed(() => {
   return '输入分支后自动匹配'
 })
 
+function readableRequirementText(id?: string, ...titles: Array<string | undefined>): string {
+  const title = titles.map((x) => String(x || '').trim()).find(Boolean)
+  const storyId = String(id || '').trim()
+  if (title && storyId) return `关联需求：${title}（ID: ${storyId}）`
+  if (title) return `关联需求：${title}`
+  if (storyId) return `关联需求：${storyId}（未取到需求名称）`
+  return '关联需求未映射'
+}
+
+function readableOwnerText(id?: string, name?: string): string {
+  const ownerId = String(id || '').trim()
+  const ownerName = String(name || '').trim()
+  if (ownerName && ownerId) return `经办人：${ownerName}（${ownerId}）`
+  if (ownerName) return `经办人：${ownerName}`
+  if (ownerId) return `经办人：${ownerId}（未取到姓名）`
+  return ''
+}
+
+const defectRequirementMatchText = computed(() => {
+  const mapped = executionMappedRequirement.value
+  const branchRequirement = branchMatchedRequirement.value
+  if (executionMappedRequirementLoading.value || branchRequirementLoading.value) return '正在匹配当前分支需求…'
+  if (mapped?.storyId || mapped?.owner || mapped?.severity) {
+    const story = readableRequirementText(mapped.storyId, mapped.storyTitle, mapped.storyName, mapped.storyAutoNumber)
+    const suffix = [
+      readableOwnerText(mapped.owner, mapped.ownerName),
+      mapped.severity ? `严重程度：${mapped.severity}` : '',
+      mapped.source ? `来源：${mapped.source}` : ''
+    ].filter(Boolean).join('；')
+    return `${story}${suffix ? ` · ${suffix}` : ''}`
+  }
+  if (branchRequirement) {
+    const title = branchRequirement.storyTitle || branchRequirement.requirementTitle || branchRequirement.documentTitle || ''
+    const story = branchRequirement.storyId
+      ? readableRequirementText(branchRequirement.storyId, title)
+      : `PRD/文档线索：${branchRequirement.documentTitle || title || '已匹配'}，待匹配真实需求`
+    const suffix = [
+      readableOwnerText(branchRequirement.owner, branchRequirement.ownerName),
+      branchRequirement.matchedBy ? `依据：${branchRequirement.matchedBy}` : '来源：分支映射'
+    ].filter(Boolean).join('；')
+    return `${story}${suffix ? ` · ${suffix}` : ''}`
+  }
+  if (executionMappedRequirementError.value) return executionMappedRequirementError.value
+  if (branchRequirementError.value) return branchRequirementError.value
+  return '未从当前分支或前次用例执行映射到需求；提交时需补关联需求'
+})
+
+const activeBranchRequirement = computed(() => branchMatchedRequirement.value)
+const branchRequirementHasRealStory = computed(() => Boolean(branchMatchedRequirement.value?.storyId))
+const branchRequirementSaveDisabled = computed(() =>
+  branchRequirementMappingSaving.value ||
+  !activeBranchRequirement.value ||
+  !branchScanReady.value
+)
+
+function reportDefectStringField(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : ''
+}
+
+function branchRequirementContextLine(): string {
+  const item = branchMatchedRequirement.value
+  if (!item) return ''
+  if (item.storyId) {
+    const title = item.storyTitle || item.requirementTitle
+    return `分支映射真实需求：${item.storyId}${title ? `（${title}）` : ''}`
+  }
+  const doc = item.documentTitle || item.requirementTitle || item.storyTitle
+  return doc ? `分支映射 PRD/文档线索：${doc}（未匹配到真实需求 ID）` : ''
+}
+
+function branchOptionLayerMatches(layer: string | undefined, target: 'backend' | 'frontend'): boolean {
+  const normalized = String(layer || '').toLowerCase()
+  if (target === 'backend') return normalized === 'backend' || normalized === 'server' || !normalized
+  return normalized === 'frontend' || normalized === 'fe' || normalized === 'mobile' || !normalized
+}
+
+function branchOptionRequirementDetail(requirement?: BranchMatchedRequirement | null): string {
+  const storyId = String(requirement?.storyId || '').trim()
+  const title = String(
+    requirement?.storyTitle || requirement?.requirementTitle || requirement?.documentTitle || ''
+  ).trim()
+  if (storyId && title) return `${storyId} · ${title}`
+  if (storyId) return storyId
+  if (title) return `需求线索 · ${title}`
+  return ''
+}
+
+function branchMappingOptionDetail(mapping: BranchRequirementMappingOption, appName = ''): string {
+  const title = String(mapping.storyTitle || mapping.requirementTitle || '').trim()
+  const story = mapping.storyId ? `${mapping.storyId}${title ? ` · ${title}` : ''}` : `需求线索 · ${title || '未命名'}`
+  return appName ? `${story} · ${appName}` : story
+}
+
+function branchRequirementOptionsFor(target: 'backend' | 'frontend'): BranchMemoryOption[] {
+  const byValue = new Map<string, BranchMemoryOption>()
+  const addOption = (option: BranchMemoryOption) => {
+    const existing = byValue.get(option.value)
+    if (!existing) {
+      byValue.set(option.value, option)
+      return
+    }
+    existing.recent = existing.recent || option.recent
+    existing.pairedValue ||= option.pairedValue
+    if (!existing.storyId && option.storyId) {
+      existing.storyId = option.storyId
+      existing.detail = option.detail
+    } else if (!existing.detail && option.detail) {
+      existing.detail = option.detail
+    }
+  }
+
+  for (const entry of branchContextHistory.value) {
+    const value = target === 'backend' ? entry.backendBranch : entry.frontendBranch
+    if (!value) continue
+    const pairedValue = target === 'backend' ? entry.frontendBranch : entry.backendBranch
+    const requirementDetail = branchOptionRequirementDetail(entry.requirement)
+    addOption({
+      value,
+      detail: requirementDetail || (pairedValue ? `关联${target === 'backend' ? '前端' : '后端'} ${pairedValue}` : '最近使用'),
+      storyId: entry.requirement?.storyId,
+      recent: true,
+      pairedValue
+    })
+  }
+
+  for (const mapping of branchRequirementMappings.value) {
+    for (const app of mapping.applications || []) {
+      const branch = String(app.workBranch || '').trim()
+      if (!branch || !branchOptionLayerMatches(app.layer, target)) continue
+      const pairedApp = (mapping.applications || []).find((candidate) =>
+        branchOptionLayerMatches(candidate.layer, target === 'backend' ? 'frontend' : 'backend')
+      )
+      addOption({
+        value: branch,
+        detail: branchMappingOptionDetail(mapping, String(app.name || '').trim()),
+        storyId: mapping.storyId,
+        pairedValue: String(pairedApp?.workBranch || '').trim()
+      })
+    }
+  }
+  return [...byValue.values()]
+}
+
+const backendBranchRequirementOptions = computed(() => branchRequirementOptionsFor('backend'))
+const frontendBranchRequirementOptions = computed(() => branchRequirementOptionsFor('frontend'))
+
 const schemasForDropdown = computed(() => {
   const all = dbSchemas.value
   const f = filterApps(all, dbSchemaSearch.value)
@@ -1293,6 +1681,19 @@ const cityByIdResult = computed(() => {
 })
 
 const merchantToolPreview = computed(() => MERCHANT_ID_MAPPINGS)
+const userGroupComparison = computed(() => {
+  const environments = userGroupResult.value?.environments ?? []
+  const sit = environments.find((item) => item.environment === 'sit')
+  const uat = environments.find((item) => item.environment === 'uat')
+  if (!sit || !uat || sit.status === 'error' || uat.status === 'error') return null
+  const sitIds = new Set(sit.matched.map((item) => item.id))
+  const uatIds = new Set(uat.matched.map((item) => item.id))
+  return {
+    common: [...sitIds].filter((id) => uatIds.has(id)).length,
+    sitOnly: [...sitIds].filter((id) => !uatIds.has(id)).length,
+    uatOnly: [...uatIds].filter((id) => !sitIds.has(id)).length
+  }
+})
 const currentTimestampSeconds = computed(() => formatTimestampSeconds(timestampNowMs.value))
 const currentTimestampMilliseconds = computed(() => formatTimestampMilliseconds(timestampNowMs.value))
 const currentTimestampReadable = computed(() => formatToolDateTime(timestampNowMs.value))
@@ -1497,6 +1898,12 @@ function stopTestcaseGeneratePolling() {
   testcaseGeneratePollTimer = undefined
 }
 
+function stopTestDataPolling() {
+  if (!testDataPollTimer) return
+  window.clearTimeout(testDataPollTimer)
+  testDataPollTimer = undefined
+}
+
 function startTaskProgressClock() {
   taskProgressNow.value = Date.now()
   if (taskProgressClockTimer) return
@@ -1524,9 +1931,34 @@ function mergeBranchMatchedApps(...groups: BranchMatchedApp[][]): BranchMatchedA
       if (item.backendBranch) prev.backendBranch = item.backendBranch
       if (item.frontendBranch) prev.frontendBranch = item.frontendBranch
       if (item.path) prev.path = item.path
+      if (item.matchedBy) prev.matchedBy = item.matchedBy
+      if (item.source) prev.source = item.source
+      if (item.requirementTitle) prev.requirementTitle = item.requirementTitle
+      if (item.storyId) prev.storyId = item.storyId
+      if (item.owner) prev.owner = item.owner
+      if (item.ownerName) prev.ownerName = item.ownerName
+      if (item.ownerLayer) prev.ownerLayer = item.ownerLayer
+      if (item.skipCheckout) prev.skipCheckout = true
     }
   }
   return [...byApp.values()].sort((a, b) => a.app.localeCompare(b.app))
+}
+
+function branchAppSourceText(item: BranchMatchedApp): string {
+  if (item.skipCheckout || item.matchedBy === 'requirement-fallback') return '需求兜底'
+  if (item.matchedBy) return item.matchedBy
+  return ''
+}
+
+function branchAppContextText(item: BranchMatchedApp): string {
+  const parts = [
+    item.app,
+    item.backendBranch ? `后端=${item.backendBranch}` : '',
+    item.frontendBranch ? `前端=${item.frontendBranch}` : '',
+    branchAppSourceText(item) ? `来源=${branchAppSourceText(item)}` : '',
+    item.skipCheckout ? '不强制检出' : ''
+  ].filter(Boolean)
+  return parts.join(' ')
 }
 
 function pollBranchScan(scanId: string, token: number, attempt = 0) {
@@ -1549,7 +1981,8 @@ function pollBranchScan(scanId: string, token: number, attempt = 0) {
       branchScanRefreshing.value = false
       branchScanInfo.value =
         state.status === 'complete'
-          ? `origin 同步完成，已匹配 ${branchMatchedApps.value.length} 个应用。`
+          ? formatBranchScanStats(state.stats, branchMatchedApps.value.length) ||
+            `origin 同步完成，已匹配 ${branchMatchedApps.value.length} 个应用。`
           : ''
       if (state.status === 'error') {
         const msg = state.error || '后台同步 origin 失败'
@@ -1571,6 +2004,237 @@ function pollBranchScan(scanId: string, token: number, attempt = 0) {
   }, attempt < 4 ? 700 : 1000)
 }
 
+function rememberCurrentBranchContext(
+  requirement: BranchMatchedRequirement | null = branchMatchedRequirement.value,
+  lifecycleId?: string
+) {
+  const next = rememberBranchContext(branchContextHistory.value, {
+    backendBranch: backendBranch.value,
+    frontendBranch: frontendBranch.value,
+    requirement,
+    lifecycleId
+  })
+  branchContextHistory.value = next
+  saveBranchContextHistory(next)
+}
+
+function currentLifecycleRequirement() {
+  const requirement = branchMatchedRequirement.value
+  return {
+    storyId: requirement?.storyId || '',
+    title: requirement?.storyTitle || requirement?.requirementTitle || requirement?.documentTitle || '',
+    url: requirement?.storyUrl || requirement?.documentUrl || '',
+    prdUrl: generatePrdLink.value.trim(),
+    techDocUrl: generateTechDocLink.value.trim(),
+    notes: testCollaborationContext.value.changeSummary || ''
+  }
+}
+
+async function ensureCurrentTestLifecycle(
+  entry: 'workspace' | 'testcase-generate' | 'testcase-execute' | 'test-data' | 'network-watch' | 'defect-submit',
+  options: { lifecycleId?: string; allowDefectSubmit?: boolean } = {}
+): Promise<string> {
+  const rememberedLifecycleId = findRememberedLifecycleId(
+    branchContextHistory.value,
+    backendBranch.value,
+    frontendBranch.value
+  )
+  const ensured = await ensureTestLifecycle({
+    lifecycleId: options.lifecycleId || rememberedLifecycleId || testLifecycleStatus.value?.context?.lifecycleId,
+    requirement: currentLifecycleRequirement(),
+    environment: serviceTestEnvironment.value,
+    repositories: branchMatchedApps.value,
+    entry,
+    authorization: options.allowDefectSubmit ? { allowDefectSubmit: true } : undefined
+  })
+  testLifecycleStatusRequestId += 1
+  testLifecycleStatusPromise = null
+  testLifecycleLoading.value = false
+  testLifecycleStatus.value = ensured
+  testLifecycleStatusLoadedAt = Date.now()
+  const next = rememberBranchContext(branchContextHistory.value, {
+    backendBranch: backendBranch.value,
+    frontendBranch: frontendBranch.value,
+    requirement: branchMatchedRequirement.value,
+    lifecycleId: ensured.lifecycleId
+  })
+  branchContextHistory.value = next
+  saveBranchContextHistory(next)
+  return ensured.lifecycleId
+}
+
+function selectBranchMemoryOption(target: 'backend' | 'frontend', option: BranchMemoryOption) {
+  if (target === 'backend' && option.pairedValue && !frontendBranch.value.trim()) {
+    frontendBranch.value = option.pairedValue
+  }
+  if (target === 'frontend' && option.pairedValue && !backendBranch.value.trim()) {
+    backendBranch.value = option.pairedValue
+  }
+  nextTick(async () => {
+    const remembered = findRememberedRequirement(
+      branchContextHistory.value,
+      backendBranch.value,
+      frontendBranch.value
+    )
+    if (remembered) branchMatchedRequirement.value = remembered
+    rememberCurrentBranchContext(remembered)
+    const lifecycleId = findRememberedLifecycleId(
+      branchContextHistory.value,
+      backendBranch.value,
+      frontendBranch.value
+    )
+    if (lifecycleId) await ensureCurrentTestLifecycle('workspace', { lifecycleId }).catch(() => undefined)
+  })
+}
+
+function normalizeBranchForMapping(value: string | undefined): string {
+  return String(value || '').trim().replace(/^origin\//, '')
+}
+
+function branchMappingContains(
+  mapping: BranchRequirementMappingOption,
+  target: 'backend' | 'frontend',
+  branchValue: string
+): boolean {
+  const branch = normalizeBranchForMapping(branchValue)
+  if (!branch) return true
+  return (mapping.applications || []).some((app) =>
+    branchOptionLayerMatches(app.layer, target) && normalizeBranchForMapping(app.workBranch) === branch
+  )
+}
+
+function requirementMappingAlreadyStored(
+  requirement: BranchMatchedRequirement,
+  requestedBackendBranch: string,
+  requestedFrontendBranch: string
+): boolean {
+  const storyId = String(requirement.storyId || '').trim()
+  if (!storyId) return false
+  return branchRequirementMappings.value.some((mapping) =>
+    String(mapping.storyId || '').trim() === storyId &&
+    branchMappingContains(mapping, 'backend', requestedBackendBranch) &&
+    branchMappingContains(mapping, 'frontend', requestedFrontendBranch)
+  )
+}
+
+async function persistMatchedRequirementMapping(
+  requirement: BranchMatchedRequirement,
+  requestedBackendBranch: string,
+  requestedFrontendBranch: string
+) {
+  const storyId = String(requirement.storyId || '').trim()
+  if (!storyId || requirementMappingAlreadyStored(requirement, requestedBackendBranch, requestedFrontendBranch)) return
+  const requestKey = [
+    storyId,
+    normalizeBranchForMapping(requestedBackendBranch),
+    normalizeBranchForMapping(requestedFrontendBranch)
+  ].join('\n')
+  if (branchRequirementMappingRequests.has(requestKey)) return
+  branchRequirementMappingRequests.add(requestKey)
+  try {
+    const data = await saveBranchRequirementMapping({
+      requirement,
+      backendBranch: requestedBackendBranch,
+      frontendBranch: requestedFrontendBranch
+    })
+    branchRequirementMappings.value = data.mappings
+    branchRequirementMappingNotice.value = '已自动记住当前分支与飞书 US'
+  } catch (e) {
+    branchRequirementMappingsError.value = e instanceof Error ? e.message : '自动保存分支与飞书 US 失败'
+  } finally {
+    branchRequirementMappingRequests.delete(requestKey)
+  }
+}
+
+async function scanBranchRequirement() {
+  const requestedBackendBranch = backendBranch.value.trim()
+  const requestedFrontendBranch = frontendBranch.value.trim()
+  const token = ++branchRequirementToken
+  const isCurrentScan = () =>
+    token === branchRequirementToken &&
+    requestedBackendBranch === backendBranch.value.trim() &&
+    requestedFrontendBranch === frontendBranch.value.trim()
+
+  branchRequirementError.value = null
+  if (!requestedBackendBranch && !requestedFrontendBranch) {
+    branchMatchedRequirement.value = null
+    branchRequirementLoading.value = false
+    return
+  }
+
+  branchRequirementLoading.value = true
+  try {
+    const result = await fetchBranchRequirement({
+      backendBranch: requestedBackendBranch,
+      frontendBranch: requestedFrontendBranch
+    })
+    if (!isCurrentScan()) return
+    const remembered = findRememberedRequirement(
+      branchContextHistory.value,
+      requestedBackendBranch,
+      requestedFrontendBranch
+    )
+    const requirement = result.requirement?.storyId
+      ? result.requirement
+      : remembered?.storyId
+        ? remembered
+        : result.requirement || remembered
+    branchMatchedRequirement.value = requirement
+    if (requirement) {
+      rememberCurrentBranchContext(requirement)
+      if (result.requirement?.storyId) {
+        void persistMatchedRequirementMapping(result.requirement, requestedBackendBranch, requestedFrontendBranch)
+      }
+    }
+  } catch (e) {
+    if (!isCurrentScan()) return
+    branchMatchedRequirement.value = findRememberedRequirement(
+      branchContextHistory.value,
+      requestedBackendBranch,
+      requestedFrontendBranch
+    )
+    branchRequirementError.value = e instanceof Error ? e.message : '需求匹配失败'
+  } finally {
+    if (isCurrentScan()) branchRequirementLoading.value = false
+  }
+}
+
+async function loadBranchRequirementMappings() {
+  if (branchRequirementMappingsLoading.value) return
+  branchRequirementMappingsLoading.value = true
+  branchRequirementMappingsError.value = null
+  try {
+    const data = await fetchBranchRequirementMappings()
+    branchRequirementMappings.value = data.mappings
+  } catch (e) {
+    branchRequirementMappingsError.value = e instanceof Error ? e.message : '加载分支映射失败'
+  } finally {
+    branchRequirementMappingsLoading.value = false
+  }
+}
+
+async function saveCurrentBranchRequirementMapping() {
+  const requirement = activeBranchRequirement.value
+  if (!requirement || !branchScanReady.value) return
+  branchRequirementMappingSaving.value = true
+  branchRequirementMappingsError.value = null
+  branchRequirementMappingNotice.value = ''
+  try {
+    const data = await saveBranchRequirementMapping({
+      requirement,
+      backendBranch: backendBranch.value.trim(),
+      frontendBranch: frontendBranch.value.trim()
+    })
+    branchRequirementMappings.value = data.mappings
+    rememberCurrentBranchContext(requirement)
+    branchRequirementMappingNotice.value = '已保存当前需求分支映射'
+  } catch (e) {
+    branchRequirementMappingsError.value = e instanceof Error ? e.message : '保存分支映射失败'
+  } finally {
+    branchRequirementMappingSaving.value = false
+  }
+}
+
 async function scanBranchMatchedApps(refresh = false) {
   const requestedBackendBranch = backendBranch.value.trim()
   const requestedFrontendBranch = frontendBranch.value.trim()
@@ -1589,13 +2253,19 @@ async function scanBranchMatchedApps(refresh = false) {
     return
   }
   branchScanLoading.value = true
-  branchScanRefreshing.value = false
+  branchScanRefreshing.value = refresh
+  const useBackgroundRefresh = refresh
+  if (refresh) {
+    branchScanInfo.value = useBackgroundRefresh
+      ? '正在多线程同步目标分支，先展示本地命中…'
+      : '正在同步所有应用 origin 后匹配…'
+  }
   try {
     const result = await fetchBranchMatchedApps({
       backendBranch: requestedBackendBranch,
       frontendBranch: requestedFrontendBranch,
       refresh,
-      background: refresh
+      background: useBackgroundRefresh
     })
     if (!isCurrentScan()) return
     branchMatchedApps.value = mergeBranchMatchedApps(result.apps)
@@ -1612,7 +2282,11 @@ async function scanBranchMatchedApps(refresh = false) {
         : '本地暂未命中，正在后台同步 origin…'
       pollBranchScan(result.scanId, token)
     } else if (refresh) {
-      branchScanInfo.value = result.message || `origin 已是最新匹配状态。`
+      branchScanRefreshing.value = false
+      branchScanInfo.value =
+        result.message ||
+        formatBranchScanStats(result.stats, branchMatchedApps.value.length) ||
+        `origin 已同步完成，已按最新远程分支匹配。`
     } else if (result.message) {
       branchScanInfo.value = result.message
     }
@@ -1622,7 +2296,10 @@ async function scanBranchMatchedApps(refresh = false) {
     branchScanRefreshing.value = false
     branchScanError.value = e instanceof Error ? e.message : '分支扫描失败'
   } finally {
-    if (isCurrentScan()) branchScanLoading.value = false
+    if (isCurrentScan()) {
+      branchScanLoading.value = false
+      if (!branchScanInfo.value.includes('后台同步')) branchScanRefreshing.value = false
+    }
   }
 }
 
@@ -1635,10 +2312,21 @@ function startNewConversation() {
   sqlStmtDraft.value = {}
   chatMessages.value = []
   activeTurnIndex.value = 0
-  testcaseGenerateTask.value = null
-  testcaseExecuteTask.value = null
-  stopTestcaseGeneratePolling()
-  stopTestcaseExecutePolling()
+  if (testCaseTab.value === 'generate') {
+    testcaseGenerateTask.value = null
+    stopTestcaseGeneratePolling()
+  }
+  if (testCaseTab.value === 'execute') {
+    testcaseExecuteTask.value = null
+    stopTestcaseExecutePolling()
+  }
+  if (testCaseTab.value === 'data') {
+    testDataTask.value = null
+    testDataExecuteConfirmed.value = false
+    testDataExecuteNote.value = ''
+    stopTestDataPolling()
+  }
+  if (!testcaseGenerateRunning.value && !testcaseExecuteRunning.value && !testDataRunning.value) stopTaskProgressClock()
   error.value = null
   chatError.value = null
   notice.value = null
@@ -2001,6 +2689,7 @@ watch(appChosen, () => {
 
 onMounted(async () => {
   window.addEventListener('beforeunload', flushSessionToStorage)
+  void loadTestDataRecipes()
   appsLoading.value = true
   const saved = loadSession()
   try {
@@ -2013,8 +2702,11 @@ onMounted(async () => {
       pickApp(pick)
       await loadBranches()
       if (saved) {
+        const rollbackProvider = shouldRollbackSavedProviderToCursor(saved.provider)
         const restoredProvider =
-          saved.providerTouched === true
+          rollbackProvider
+            ? DEFAULT_AGENT_PROVIDER
+            : saved.providerTouched === true
             ? saved.provider
             : shouldMigrateSavedProviderToCodex(saved.provider)
               ? DEFAULT_AGENT_PROVIDER
@@ -2022,13 +2714,13 @@ onMounted(async () => {
         if (restoredProvider === 'cursor' || restoredProvider === 'codex') {
           selectedProvider.value = restoredProvider
         }
-        providerTouched.value = saved.providerTouched === true
+        providerTouched.value = rollbackProvider ? false : saved.providerTouched === true
         if (shouldMigrateSavedCursorModelToAuto(selectedProvider.value, saved.modelId)) {
           selectedModelId.value = 'auto'
-        } else if (saved.modelId) {
-          selectedModelId.value = resolveModelId(selectedProvider.value, saved.modelId)
+        } else if (shouldMigrateSavedCodexModelTo56(selectedProvider.value, saved.modelId)) {
+          selectedModelId.value = 'gpt-5.6-sol'
         } else {
-          selectedModelId.value = modelOptionsByProvider[selectedProvider.value][0].id
+          selectedModelId.value = resolveRestoredModelId(selectedProvider.value, saved.modelId)
         }
         const visible = branchOptionsVisible.value
         if (saved.branch && visible.includes(saved.branch)) {
@@ -2038,7 +2730,13 @@ onMounted(async () => {
         backendBranch.value = (saved.backendBranch ?? '').trim()
         frontendBranch.value = (saved.frontendBranch ?? '').trim()
         branchMatchedApps.value = saved.branchMatchedApps ?? []
+        const restoredTab = saved.testCaseTab ?? 'generate'
+        testCaseTab.value = restoredTab
         question.value = saved.question
+        questionDrafts.value[restoredTab] = {
+          question: saved.question,
+          attachments: []
+        }
         generatePrdLink.value = saved.generatePrdLink ?? ''
         generateTechDocLink.value = saved.generateTechDocLink ?? ''
         testCollaborationContext.value = {
@@ -2052,7 +2750,6 @@ onMounted(async () => {
         const restoredTurns = pairChatTurns(saved.chatMessages ?? [])
         if (restoredTurns.length) activeTurnIndex.value = restoredTurns.length - 1
         metaMode.value = saved.metaMode
-        testCaseTab.value = saved.testCaseTab ?? 'generate'
       }
     }
   } catch (e) {
@@ -2061,7 +2758,11 @@ onMounted(async () => {
     appsLoading.value = false
     skipSessionPersist.value = false
   }
+  if (branchScanReady.value) rememberCurrentBranchContext()
+  await loadBranchRequirementMappings()
+  void loadTestLifecycleStatus()
   if (branchScanReady.value && !branchMatchedApps.value.length) void scanBranchMatchedApps()
+  if (branchScanReady.value) void scanBranchRequirement()
   if (testCaseTab.value === 'monitor') void loadNetworkWatchDashboard()
   if (testCaseTab.value === 'upload') void loadAgileCaseUploadFiles()
   timestampClockTimer = window.setInterval(() => {
@@ -2074,6 +2775,10 @@ onUnmounted(() => {
   stopBranchScanPolling()
   stopTestcaseGeneratePolling()
   stopTestcaseExecutePolling()
+  stopTestDataPolling()
+  stopNetworkWatchAutoProbe()
+  stopNetworkWatchLiveEvents()
+  stopNetworkWatchReportSelectionPolling()
   clearTimeout(kbCopyTimer)
   if (timestampClockTimer) window.clearInterval(timestampClockTimer)
   document.body.style.overflow = ''
@@ -2143,10 +2848,10 @@ async function loadTestcaseCaseFiles() {
   try {
     const data = await fetchTestcaseReports('md')
     testcaseReportsDir.value = data.dir
-    testcaseCaseFiles.value = data.files
+    testcaseCaseFiles.value = data.files.filter((file) => !/-脑图版\.md$/i.test(file.name))
     if (
       selectedTestcaseCaseName.value &&
-      !data.files.some((file) => file.name === selectedTestcaseCaseName.value)
+      !testcaseCaseFiles.value.some((file) => file.name === selectedTestcaseCaseName.value)
     ) {
       selectedTestcaseCaseName.value = ''
     }
@@ -2158,7 +2863,7 @@ async function loadTestcaseCaseFiles() {
 }
 
 async function removeTestcaseCaseFile(file: TestcaseReportFile) {
-  const ok = window.confirm(`删除 Markdown 用例「${file.name}」？此操作不可撤销。`)
+  const ok = window.confirm(`删除测试用例「${file.name}」？此操作不可撤销。`)
   if (!ok) return
   testcaseReportDeletingName.value = file.name
   testcaseCaseFilesError.value = null
@@ -2177,24 +2882,747 @@ function networkWatchDraftBusy(id: string, kind: 'confirm' | 'submit'): boolean 
   return networkWatchDraftActionId.value === id && networkWatchDraftActionKind.value === kind
 }
 
+function networkWatchFindingClassification(finding: NetworkWatchFinding): string {
+  const evidence = finding.evidence || {}
+  const label = evidence.classificationLabel
+  const code = evidence.classification
+  return typeof label === 'string' && label.trim()
+    ? label.trim()
+    : typeof code === 'string'
+      ? code.trim()
+      : ''
+}
+
+function networkWatchHealthUserRangeText(): string {
+  const range = networkWatchHealth.value?.agent?.testUserRange
+  return range ? `${range.start}-${range.end}` : '未返回'
+}
+
+function networkWatchHealthAutoText(): string {
+  const agent = networkWatchHealth.value?.agent
+  if (!agent) return '未返回'
+  const enabled = agent.autoContextEnabled ? '已启用' : '未启用'
+  return `${enabled} · 分数≥${agent.autoContextMinScore ?? '-'} · 领先≥${agent.autoContextMinLead ?? '-'}`
+}
+
+function networkWatchHealthLpaasText(): string {
+  const lpaas = networkWatchHealth.value?.agent?.lpaasLog
+  if (!lpaas) return '未返回'
+  return [
+    lpaas.env ? `环境 ${lpaas.env}` : '',
+    typeof lpaas.lookbackMinutes === 'number' ? `窗口 ${lpaas.lookbackMinutes}min` : '',
+    `AppMap ${lpaas.appMapConfigured ? '已配' : '未配'}`,
+    `Token ${lpaas.accessTokenConfigured ? '已配' : '未配'}`
+  ].filter(Boolean).join(' · ')
+}
+
+function networkWatchHealthKnowledgeText(): string {
+  const capture = networkWatchHealth.value?.agent?.knowledgeCapture
+  if (!capture) return '未返回'
+  return `${capture.enabled ? '已启用' : '未启用'} · ${capture.dir || '未返回目录'}`
+}
+
+function networkWatchHealthWhistleText(): string {
+  const whistle = networkWatchHealth.value?.agent?.whistle
+  if (!whistle) return '未返回'
+  if (!whistle.enabled) return '未启用'
+  if (!whistle.available) return `未连接${whistle.lastError ? ` · ${whistle.lastError}` : ''}`
+  return [
+    '已连接',
+    `设备会话 ${whistle.ingestedCount || 0}`,
+    whistle.lastClientIp ? `最近客户端 ${whistle.lastClientIp}` : '',
+    whistle.ignoredLocalCount ? `已过滤本机 ${whistle.ignoredLocalCount}` : ''
+  ].filter(Boolean).join(' · ')
+}
+
+function networkWatchFindingLogProbeText(finding: NetworkWatchFinding): string {
+  const evidence = finding.evidence || {}
+  const probe = evidence.logProbe
+  if (!probe || typeof probe !== 'object' || Array.isArray(probe)) return ''
+  const logProbe = probe as Record<string, unknown>
+  const status = typeof logProbe.status === 'string' && logProbe.status.trim() ? logProbe.status.trim() : 'prepared'
+  const env = typeof logProbe.env === 'string' && logProbe.env.trim() ? logProbe.env.trim() : ''
+  const apps = Array.isArray(logProbe.appCandidates)
+    ? logProbe.appCandidates.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 3)
+    : []
+  const terms = Array.isArray(logProbe.queryTerms)
+    ? logProbe.queryTerms.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 4)
+    : []
+  const searchUrls = Array.isArray(logProbe.searchUrls)
+    ? logProbe.searchUrls
+        .map((item) => (item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : null))
+        .filter((item): item is Record<string, unknown> => Boolean(item?.url))
+    : []
+  const searchResult = logProbe.searchResult && typeof logProbe.searchResult === 'object' && !Array.isArray(logProbe.searchResult)
+    ? logProbe.searchResult as Record<string, unknown>
+    : null
+  const count = typeof searchResult?.count === 'number' ? `命中 ${searchResult.count}` : ''
+  const resultStatus = typeof searchResult?.status === 'string' && searchResult.status ? `查询 ${searchResult.status}` : ''
+  const parts = [
+    `日志补证 ${status}`,
+    env ? `环境 ${env}` : '',
+    apps.length ? `应用 ${apps.join('/')}` : '',
+    terms.length ? `关键词 ${terms.join(' / ')}` : '',
+    searchUrls.length ? `日志链接 ${searchUrls.length}` : '',
+    count || resultStatus
+  ].filter(Boolean)
+  return parts.join(' · ')
+}
+
+function networkWatchSuggestionReasonText(suggestion: NetworkWatchCaseSuggestion): string {
+  return (suggestion.reasons || [])
+    .slice(0, 3)
+    .map((item) => item.reason)
+    .join(' / ')
+}
+
+function networkWatchAutoContextReasonLabel(reason: string): string {
+  const labels: Record<string, string> = {
+    'auto-context-disabled': '自动识别未启用',
+    'active-execution-exists': '已有执行上下文',
+    'only-bound-events': '最近只有已绑定流量',
+    'no-recent-events': '暂无最近流量',
+    'no-case-candidate': '未命中候选用例',
+    'candidate-confidence-low': '候选置信度不足',
+    'candidate-score-below-threshold': '候选分数不足',
+    'candidate-lead-below-threshold': '候选领先不足',
+    'no-in-range-test-user': '未识别测试用户'
+  }
+  return labels[reason] || reason
+}
+
+function networkWatchAutoContextStatusText(): string {
+  const status = networkWatchAutoContextStatus.value
+  if (!status) return '未识别'
+  const decision = status.decision
+  if (decision.ready) return '可自动启动'
+  return decision.blockingReasons.map(networkWatchAutoContextReasonLabel).join(' / ') || '暂不启动'
+}
+
+function networkWatchAutoContextTopText(): string {
+  const decision = networkWatchAutoContextStatus.value?.decision
+  if (!decision?.top) return ''
+  const tester = decision.detectedTesterUserId ? `用户 ${decision.detectedTesterUserId}` : `用户池 ${decision.userIdRange.start}-${decision.userIdRange.end}`
+  return `${decision.top.caseId} · ${decision.top.confidence} · 分数 ${decision.top.score} · 领先 ${decision.lead} · ${tester}`
+}
+
+function networkWatchAutoContextText(execution: NetworkWatchExecution | null): string {
+  const auto = execution?.autoContext || null
+  if (!auto) return ''
+  const score = typeof auto.score === 'number' ? auto.score : ''
+  const eventCount = typeof auto.eventCount === 'number' ? auto.eventCount : ''
+  const tester = typeof auto.detectedTesterUserId === 'string' ? auto.detectedTesterUserId : ''
+  return ['自动识别', score ? `分数 ${score}` : '', eventCount ? `流量 ${eventCount}` : '', tester ? `用户 ${tester}` : ''].filter(Boolean).join(' · ')
+}
+
+async function refreshNetworkWatchCaseSuggestions() {
+  networkWatchCaseSuggestionLoading.value = true
+  networkWatchError.value = null
+  try {
+    const status = await fetchNetworkWatchAutoContextStatus(5)
+    networkWatchAutoContextStatus.value = status
+    networkWatchCaseSuggestions.value = status.suggestionResult?.suggestions || []
+    networkWatchCaseSuggestionEventCount.value = status.suggestionResult?.eventCount || 0
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : '识别候选用例失败'
+  } finally {
+    networkWatchCaseSuggestionLoading.value = false
+  }
+}
+
+function applyNetworkWatchCaseSuggestion(suggestion: NetworkWatchCaseSuggestion) {
+  const hit = allMonitorCaseOptions.value.find((item) => item.key === suggestion.id)
+    || allMonitorCaseOptions.value.find((item) => item.case.id === suggestion.caseId && item.case.fileName === suggestion.fileName)
+    || allMonitorCaseOptions.value.find((item) => item.case.id === suggestion.caseId)
+  if (!hit) {
+    networkWatchError.value = '候选用例未命中当前 HTML 用例，请先刷新用例监测索引'
+    return
+  }
+  selectedMonitorReportName.value = hit.case.fileName || selectedMonitorReportName.value
+  selectedMonitorCaseKey.value = hit.key
+  selectedMonitorStepId.value = hit.case.steps?.[0]?.id || ''
+  networkWatchLaunchMessage.value = `已采用候选 ${hit.case.fileName} / ${suggestion.caseId}，可直接开始执行监测`
+}
+
+function selectMonitorReport(reportName: string) {
+  selectedMonitorReportName.value = reportName
+  if (selectedMonitorCase.value?.fileName !== reportName) {
+    selectedMonitorCaseKey.value = ''
+    selectedMonitorStepId.value = ''
+  }
+  const report = monitorReportOptions.value.find((item) => item.fileName === reportName)
+  if (report) networkWatchLaunchMessage.value = `已选择 HTML 用例 ${report.fileName}，请在该 HTML 报告里勾选 case`
+}
+
+function monitorReportUrl(fileName: string): string {
+  return `/api/testcase-reports/file?type=html&name=${encodeURIComponent(fileName)}`
+}
+
+function reportSelectionFileName(selection: NetworkWatchReportSelection | null): string {
+  const rawUrl = selection?.reportUrl || ''
+  try {
+    const parsed = new URL(rawUrl, window.location.origin)
+    const name = parsed.searchParams.get('name') || parsed.pathname.split('/').pop() || ''
+    return decodeURIComponent(name).trim()
+  } catch {
+    return rawUrl.split(/[\\/]/).pop()?.trim() || ''
+  }
+}
+
+function applyNetworkWatchReportSelection(selection: NetworkWatchReportSelection | null) {
+  if (!selection?.caseId || !selection.selectedAt) return
+  if (selection.selectedAt === lastAppliedMonitorReportSelectionAt.value) return
+  lastAppliedMonitorReportSelectionAt.value = selection.selectedAt
+  const fileName = reportSelectionFileName(selection)
+  if (fileName) selectedMonitorReportName.value = fileName
+  const caseMatches = allMonitorCaseOptions.value.filter((item) => item.case.id === selection.caseId)
+  const hit = (fileName ? caseMatches.find((item) => item.case.fileName === fileName) : null)
+    || caseMatches[0]
+    || allMonitorCaseOptions.value.find((item) => item.case.id.toLowerCase() === selection.caseId.toLowerCase())
+  if (selection.checked === false) {
+    if (hit && selectedMonitorCaseKey.value === hit.key) {
+      selectedMonitorCaseKey.value = ''
+      selectedMonitorStepId.value = ''
+      networkWatchLaunchMessage.value = `报告页已取消勾选 ${selection.caseId}，已清空监测选中 Test`
+    }
+    return
+  }
+  if (!hit) {
+    networkWatchLaunchMessage.value = `报告页选中 ${selection.caseId}，但当前监测列表未命中，请刷新用例监测索引`
+    return
+  }
+  selectedMonitorReportName.value = hit.case.fileName || selectedMonitorReportName.value
+  selectedMonitorCaseKey.value = hit.key
+  selectedMonitorStepId.value = hit.case.steps?.[0]?.id || ''
+  networkWatchLaunchMessage.value = `已同步报告页选中 ${hit.case.fileName} / ${hit.case.id}，监测已自动启动`
+}
+
+function monitorCaseWatchPointCount(testCase: TestcaseMonitorCase | null, kind?: string): number {
+  const points = testCase?.watchPoints || []
+  if (!kind) return points.length
+  return points.filter((point) => point.kind === kind || (kind === 'sql' && Boolean(point.sql))).length
+}
+
+function monitorCaseWatchPointSummary(testCase: TestcaseMonitorCase | null): string {
+  if (!testCase) return '暂无监测点'
+  const sql = monitorCaseWatchPointCount(testCase, 'sql')
+  const api = monitorCaseWatchPointCount(testCase, 'api')
+  const log = monitorCaseWatchPointCount(testCase, 'log')
+  return [`SQL ${sql}`, `API ${api}`, `Log ${log}`].join(' / ')
+}
+
+function monitorCaseStepPreview(testCase: TestcaseMonitorCase | null): string {
+  const steps = testCase?.steps || []
+  if (!steps.length) return '暂无步骤'
+  return steps.slice(0, 2).map((step) => `S${step.index} ${step.title}`).join('；')
+}
+
+function stopNetworkWatchReportSelectionPolling() {
+  if (!networkWatchReportSelectionTimer) return
+  window.clearInterval(networkWatchReportSelectionTimer)
+  networkWatchReportSelectionTimer = undefined
+}
+
+function startNetworkWatchReportSelectionPolling() {
+  if (networkWatchReportSelectionTimer || testCaseTab.value !== 'monitor') return
+  networkWatchReportSelectionTimer = window.setInterval(async () => {
+    if (testCaseTab.value !== 'monitor') return
+    try {
+      const [data, current] = await Promise.all([
+        fetchNetworkWatchReportSelection(),
+        fetchCurrentNetworkWatchExecution()
+      ])
+      applyNetworkWatchReportSelection(data.selection)
+      if (current.current?.id !== currentNetworkWatchExecution.value?.id) {
+        currentNetworkWatchExecution.value = current.current
+        syncNetworkWatchFeedbackExecution(current.current)
+        networkWatchEvidence.value = current.current
+          ? await fetchNetworkWatchExecutionEvidence(current.current.id).catch(() => null)
+          : null
+      }
+    } catch {
+      /* 报告页选中同步是辅助能力，失败不打断监测页。 */
+    }
+  }, 1500)
+}
+
 async function loadNetworkWatchDashboard() {
   networkWatchLoading.value = true
   networkWatchError.value = null
   try {
-    const [health, candidates, drafts, submitted] = await Promise.all([
+    const [health, candidates, findings, drafts, submitted, monitorIndex, caseMap, currentExecution, autoContextStatus, reportSelection] = await Promise.all([
       fetchNetworkWatchHealth(),
       fetchNetworkWatchCandidates(),
+      fetchNetworkWatchFindings(),
       fetchNetworkWatchDrafts(),
-      fetchNetworkWatchSubmitted()
+      fetchNetworkWatchSubmitted(),
+      fetchTestcaseMonitorIndex(),
+      fetchRequirementCaseMap(),
+      fetchCurrentNetworkWatchExecution(),
+      fetchNetworkWatchAutoContextStatus(5).catch(() => null),
+      fetchNetworkWatchReportSelection().catch(() => ({ selection: null }))
     ])
     networkWatchHealth.value = health
     networkWatchCandidates.value = candidates
+    networkWatchFindings.value = findings
     networkWatchDrafts.value = drafts
     networkWatchSubmitted.value = submitted
+    testcaseMonitorIndex.value = monitorIndex
+    requirementCaseMap.value = caseMap
+    currentNetworkWatchExecution.value = currentExecution.current
+    syncNetworkWatchFeedbackExecution(currentExecution.current)
+    networkWatchAutoContextStatus.value = autoContextStatus
+    networkWatchEvidence.value = currentExecution.current
+      ? await fetchNetworkWatchExecutionEvidence(currentExecution.current.id)
+      : null
+    if (!currentExecution.current) {
+      networkWatchCaseSuggestions.value = autoContextStatus?.suggestionResult?.suggestions || []
+      networkWatchCaseSuggestionEventCount.value = autoContextStatus?.suggestionResult?.eventCount || 0
+    }
+    if (selectedMonitorReportName.value && !monitorReportOptions.value.some((item) => item.fileName === selectedMonitorReportName.value)) {
+      selectedMonitorReportName.value = ''
+      selectedMonitorCaseKey.value = ''
+      selectedMonitorStepId.value = ''
+    }
+    if (selectedMonitorCaseKey.value && !allMonitorCaseOptions.value.some((item) => item.key === selectedMonitorCaseKey.value)) {
+      selectedMonitorCaseKey.value = ''
+      selectedMonitorStepId.value = ''
+    }
+    applyNetworkWatchReportSelection(reportSelection.selection)
+    scheduleNetworkWatchAutoProbe()
+    startNetworkWatchLiveEvents()
+    startNetworkWatchReportSelectionPolling()
   } catch (e) {
     networkWatchError.value = e instanceof Error ? e.message : '实时监测面板加载失败'
   } finally {
     networkWatchLoading.value = false
+  }
+}
+
+async function runMonitorDbProbe() {
+  networkWatchDbProbeRunning.value = true
+  networkWatchError.value = null
+  try {
+    const result = await runNetworkWatchDbProbe()
+    networkWatchLaunchMessage.value = result.message || 'DB 监测已执行'
+    await loadNetworkWatchDashboard()
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : 'DB 监测执行失败'
+  } finally {
+    networkWatchDbProbeRunning.value = false
+  }
+}
+
+function stopNetworkWatchAutoProbe() {
+  if (!networkWatchAutoProbeTimer) return
+  window.clearTimeout(networkWatchAutoProbeTimer)
+  networkWatchAutoProbeTimer = undefined
+}
+
+function upsertNetworkWatchItem<T extends { id: string }>(items: T[], item: T, limit = 100): T[] {
+  const next = [item, ...items.filter((existing) => existing.id !== item.id)]
+  return next.slice(0, limit)
+}
+
+function networkWatchPayloadMatchesCurrent(payload: any): boolean {
+  const executionId = currentNetworkWatchExecution.value?.id
+  if (!executionId) return false
+  return payload?.executionId === executionId || payload?.context?.executionId === executionId
+}
+
+function scheduleNetworkWatchEvidenceRefresh(delayMs = 700) {
+  if (networkWatchEvidenceRefreshTimer) window.clearTimeout(networkWatchEvidenceRefreshTimer)
+  networkWatchEvidenceRefreshTimer = window.setTimeout(async () => {
+    networkWatchEvidenceRefreshTimer = undefined
+    const executionId = currentNetworkWatchExecution.value?.id
+    if (!executionId) return
+    try {
+      networkWatchEvidence.value = await fetchNetworkWatchExecutionEvidence(executionId)
+    } catch {
+      /* 面板刷新或下一条事件会重试。 */
+    }
+  }, delayMs)
+}
+
+function scheduleNetworkWatchCaseSuggestionRefresh(delayMs = 1200) {
+  if (currentNetworkWatchExecution.value?.status === 'active') return
+  if (networkWatchSuggestionRefreshTimer) window.clearTimeout(networkWatchSuggestionRefreshTimer)
+  networkWatchSuggestionRefreshTimer = window.setTimeout(() => {
+    networkWatchSuggestionRefreshTimer = undefined
+    refreshNetworkWatchCaseSuggestions()
+  }, delayMs)
+}
+
+function scheduleNetworkWatchExecutionRefresh(delayMs = 500) {
+  window.setTimeout(async () => {
+    try {
+      const current = await fetchCurrentNetworkWatchExecution()
+      currentNetworkWatchExecution.value = current.current
+      if (current.current?.currentStepId) selectedMonitorStepId.value = current.current.currentStepId
+    } catch {
+      /* 自动步骤刷新失败不打断实时监测。 */
+    }
+  }, delayMs)
+}
+
+function liveDbProbeReasonText(reason: string): string {
+  if (reason === 'auto-step') return '自动识别步骤'
+  if (reason === 'write-intent') return '疑似写入动作'
+  if (reason === 'error-event') return '异常事件'
+  return '实时事件'
+}
+
+function executionHasRunnableSqlProbe(execution: NetworkWatchExecution | null | undefined): boolean {
+  return Boolean(execution?.watchPoints?.some((point) => point.kind === 'sql' && Boolean(point.sql)))
+}
+
+function executionStepNeedsDatabaseCheck(execution: NetworkWatchExecution | null | undefined): boolean {
+  if (!execution) return false
+  const step = (execution.steps || []).find((item) => item.id === execution.currentStepId)
+  const hasStepBoundSqlPoint = Boolean(step && execution.watchPoints?.some((point) =>
+    point.kind === 'sql' && Boolean(point.sql) && Boolean(point.stepHints?.some((hint) =>
+      hint.stepId === step.id || Number(hint.stepIndex) === Number(step.index)
+    ))
+  ))
+  if (hasStepBoundSqlPoint) return true
+  const text = [execution.currentStepTitle, step?.title, step?.action, step?.expected].filter(Boolean).join('\n')
+  return /(数据库|查库|库表|落库|落表|分表|分片|数据校验|数据对比|\b(?:db|sql|mysql)\b)/i.test(text)
+}
+
+function shouldAutomaticallyProbeDatabase(reason: string): boolean {
+  const execution = currentNetworkWatchExecution.value
+  if (!execution || execution.status !== 'active' || !executionHasRunnableSqlProbe(execution)) return false
+  if (reason === 'write-intent' || reason === 'error-event' || reason === 'auto-step') return true
+  return executionStepNeedsDatabaseCheck(execution)
+}
+
+function networkWatchDatabaseDecisionText(): string {
+  const execution = currentNetworkWatchExecution.value
+  if (!execution) return '数据库：等待选择测试用例'
+  if (networkWatchDbProbeRunning.value) return '数据库：正在自动核验'
+  if (!executionHasRunnableSqlProbe(execution)) return '数据库：当前用例未配置可执行 SQL 监测点，持续采集流量证据'
+  if (networkWatchLastProbeExecutionId.value === execution.id && networkWatchLastProbeAt.value) {
+    return `数据库：已自动核验（${networkWatchLastProbeReason.value || '实时事件'}）`
+  }
+  if (executionStepNeedsDatabaseCheck(execution)) return '数据库：当前步骤需要落库核验，等待关联流量后自动执行'
+  return '数据库：等待写入动作或数据库核验步骤后自动执行'
+}
+
+function eventLooksLikeWriteIntent(event: NetworkWatchEvent): boolean {
+  const text = [
+    event.request.method,
+    event.request.path,
+    event.request.url,
+    event.request.bodySnippet,
+    event.response.bodySnippet
+  ].join('\n')
+  return /(POST|PUT|PATCH|DELETE|create|save|submit|finish|callback|pay|order|write|insert|update|完成|保存|提交|领取|支付|下单|复制|回调|落库|写入)/i.test(text)
+}
+
+function scheduleNetworkWatchLiveDbProbe(reason = 'event', delayMs = 1800) {
+  if (networkWatchDbProbeRunning.value) return
+  if (testCaseTab.value !== 'monitor' || currentNetworkWatchExecution.value?.status !== 'active') return
+  if (!shouldAutomaticallyProbeDatabase(reason)) return
+  if (networkWatchLiveProbeTimer) window.clearTimeout(networkWatchLiveProbeTimer)
+  networkWatchProbeReason.value = liveDbProbeReasonText(reason)
+  networkWatchLiveProbeTimer = window.setTimeout(async () => {
+    networkWatchLiveProbeTimer = undefined
+    if (networkWatchDbProbeRunning.value) return
+    networkWatchDbProbeRunning.value = true
+    const reasonText = networkWatchProbeReason.value || liveDbProbeReasonText(reason)
+    try {
+      const result = await runNetworkWatchDbProbe()
+      networkWatchLastProbeReason.value = reasonText
+      networkWatchLastProbeAt.value = new Date().toISOString()
+      networkWatchLastProbeExecutionId.value = result.execution.id
+      if (result.findings.length) networkWatchLaunchMessage.value = `${result.message}（触发：${reasonText}）`
+      networkWatchFindings.value = await fetchNetworkWatchFindings()
+      scheduleNetworkWatchEvidenceRefresh(0)
+    } catch {
+      /* 实时触发的 DB 探测不打断手工执行。 */
+    } finally {
+      networkWatchDbProbeRunning.value = false
+      networkWatchProbeReason.value = ''
+    }
+  }, delayMs)
+}
+
+function stopNetworkWatchLiveEvents() {
+  if (networkWatchReconnectTimer) {
+    window.clearTimeout(networkWatchReconnectTimer)
+    networkWatchReconnectTimer = undefined
+  }
+  if (networkWatchEventSource) {
+    networkWatchEventSource.close()
+    networkWatchEventSource = undefined
+  }
+  if (networkWatchEvidenceRefreshTimer) {
+    window.clearTimeout(networkWatchEvidenceRefreshTimer)
+    networkWatchEvidenceRefreshTimer = undefined
+  }
+  if (networkWatchLiveProbeTimer) {
+    window.clearTimeout(networkWatchLiveProbeTimer)
+    networkWatchLiveProbeTimer = undefined
+  }
+  if (networkWatchSuggestionRefreshTimer) {
+    window.clearTimeout(networkWatchSuggestionRefreshTimer)
+    networkWatchSuggestionRefreshTimer = undefined
+  }
+}
+
+function parseNetworkWatchLivePayload<T>(raw: Event, eventName: string): T | null {
+  try {
+    return JSON.parse((raw as MessageEvent).data) as T
+  } catch (error) {
+    console.warn(`[network-watch] ignored invalid ${eventName} event`, error)
+    return null
+  }
+}
+
+function startNetworkWatchLiveEvents() {
+  if (testCaseTab.value !== 'monitor' || networkWatchEventSource || typeof EventSource === 'undefined') return
+  if (networkWatchReconnectTimer) {
+    window.clearTimeout(networkWatchReconnectTimer)
+    networkWatchReconnectTimer = undefined
+  }
+  const source = new EventSource('/api/network-watch/live/events')
+  networkWatchEventSource = source
+
+  source.addEventListener('finding', (raw) => {
+    const finding = parseNetworkWatchLivePayload<NetworkWatchFinding>(raw, 'finding')
+    if (!finding) return
+    networkWatchFindings.value = upsertNetworkWatchItem(networkWatchFindings.value, finding)
+    if (networkWatchPayloadMatchesCurrent(finding)) scheduleNetworkWatchEvidenceRefresh(300)
+  })
+  source.addEventListener('candidate', (raw) => {
+    const candidate = parseNetworkWatchLivePayload<NetworkWatchCandidate>(raw, 'candidate')
+    if (!candidate) return
+    networkWatchCandidates.value = upsertNetworkWatchItem(networkWatchCandidates.value, candidate)
+    if (networkWatchPayloadMatchesCurrent(candidate)) scheduleNetworkWatchEvidenceRefresh(500)
+  })
+  source.addEventListener('draft', (raw) => {
+    const draft = parseNetworkWatchLivePayload<NetworkWatchDraft>(raw, 'draft')
+    if (!draft) return
+    networkWatchDrafts.value = upsertNetworkWatchItem(networkWatchDrafts.value, draft)
+  })
+  source.addEventListener('execution', (raw) => {
+    const payload = parseNetworkWatchLivePayload<NetworkWatchExecutionRealtimeEvent>(raw, 'execution')
+    if (!payload) return
+    if (payload.action === 'finished') {
+      if (currentNetworkWatchExecution.value?.id === payload.execution.id) {
+        currentNetworkWatchExecution.value = null
+        networkWatchEvidence.value = null
+        syncNetworkWatchFeedbackExecution(null)
+      }
+      return
+    }
+    currentNetworkWatchExecution.value = payload.execution
+    syncNetworkWatchFeedbackExecution(payload.execution)
+    selectedMonitorStepId.value = payload.execution.currentStepId || payload.execution.steps?.[0]?.id || selectedMonitorStepId.value
+    if (networkWatchLastProbeExecutionId.value !== payload.execution.id) {
+      networkWatchLastProbeReason.value = ''
+      networkWatchLastProbeAt.value = ''
+    }
+    networkWatchLaunchMessage.value = payload.execution.mappingSource === 'auto-case-suggestion'
+      ? `已自动识别并开始监测 ${payload.execution.caseId}`
+      : `已开始监测 ${payload.execution.caseId}`
+    scheduleNetworkWatchEvidenceRefresh(250)
+    scheduleNetworkWatchAutoProbe(2500)
+  })
+  source.addEventListener('event', (raw) => {
+    const event = parseNetworkWatchLivePayload<NetworkWatchEvent>(raw, 'event')
+    if (!event) return
+    if (!currentNetworkWatchExecution.value) scheduleNetworkWatchCaseSuggestionRefresh()
+    if (!networkWatchPayloadMatchesCurrent(event)) return
+    scheduleNetworkWatchEvidenceRefresh(600)
+    if (event.context?.stepAutoMatched) scheduleNetworkWatchExecutionRefresh()
+    if (!event.context?.noiseReason) {
+      const status = Number(event.response.status || 0)
+      if (event.context?.stepAutoMatched) scheduleNetworkWatchLiveDbProbe('auto-step', 500)
+      else if (status >= 500 || event.response.errorType) scheduleNetworkWatchLiveDbProbe('error-event', 700)
+      else if (eventLooksLikeWriteIntent(event)) scheduleNetworkWatchLiveDbProbe('write-intent', 900)
+      else scheduleNetworkWatchLiveDbProbe('event', 1800)
+    }
+  })
+  source.onerror = () => {
+    if (networkWatchEventSource !== source) return
+    stopNetworkWatchLiveEvents()
+    if (testCaseTab.value === 'monitor') {
+      networkWatchReconnectTimer = window.setTimeout(() => {
+        networkWatchReconnectTimer = undefined
+        startNetworkWatchLiveEvents()
+      }, 3000)
+    }
+  }
+}
+
+function scheduleNetworkWatchAutoProbe(delayMs = 15000) {
+  stopNetworkWatchAutoProbe()
+  if (testCaseTab.value !== 'monitor') return
+  if (currentNetworkWatchExecution.value?.status !== 'active') return
+  if (!shouldAutomaticallyProbeDatabase('periodic')) return
+  networkWatchAutoProbeTimer = window.setTimeout(async () => {
+    if (networkWatchDbProbeRunning.value) {
+      scheduleNetworkWatchAutoProbe(5000)
+      return
+    }
+    try {
+      const result = await runNetworkWatchDbProbe()
+      networkWatchLastProbeReason.value = '周期核验'
+      networkWatchLastProbeAt.value = new Date().toISOString()
+      networkWatchLastProbeExecutionId.value = result.execution.id
+      if (result.findings.length) {
+        networkWatchLaunchMessage.value = result.message
+      }
+      await loadNetworkWatchDashboard()
+    } catch {
+      /* 手动刷新或下一轮会显示具体错误；自动探测避免打断手工执行。 */
+    } finally {
+      scheduleNetworkWatchAutoProbe(15000)
+    }
+  }, delayMs)
+}
+
+async function refreshTestcaseMonitorIndex() {
+  networkWatchIndexRefreshing.value = true
+  networkWatchError.value = null
+  try {
+    const [monitorIndex, caseMap] = await Promise.all([
+      fetchTestcaseMonitorIndex(true),
+      fetchRequirementCaseMap(true)
+    ])
+    testcaseMonitorIndex.value = monitorIndex
+    requirementCaseMap.value = caseMap
+    if (selectedMonitorReportName.value && !monitorReportOptions.value.some((item) => item.fileName === selectedMonitorReportName.value)) {
+      selectedMonitorReportName.value = ''
+      selectedMonitorCaseKey.value = ''
+      selectedMonitorStepId.value = ''
+    }
+    if (!allMonitorCaseOptions.value.some((item) => item.key === selectedMonitorCaseKey.value)) {
+      selectedMonitorCaseKey.value = ''
+      selectedMonitorStepId.value = ''
+    }
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : '刷新用例监测索引失败'
+  } finally {
+    networkWatchIndexRefreshing.value = false
+  }
+}
+
+async function startMonitorExecution() {
+  const selected = selectedMonitorCase.value
+  if (!selected) {
+    networkWatchError.value = '请先选择一条测试用例'
+    return
+  }
+  networkWatchExecutionBusy.value = true
+  networkWatchError.value = null
+  try {
+    const lifecycleId = await ensureCurrentTestLifecycle('network-watch')
+    const execution = await startNetworkWatchExecution({
+      caseId: selected.id,
+      caseTitle: selected.title,
+      caseFile: selected.file,
+      requirementId: selected.requirementId,
+      requirementTitle: selected.requirementTitle,
+      testerUserId: monitorTesterUserId.value.trim() || undefined,
+      userIdRange: testcaseMonitorIndex.value?.userIdRange || { start: 1851901, end: 1851999 },
+      steps: selected.steps || [],
+      currentStepId: selectedMonitorStep.value?.id,
+      currentStepIndex: selectedMonitorStep.value?.index,
+      currentStepTitle: selectedMonitorStep.value?.title,
+      watchPoints: selected.watchPoints || [],
+      lifecycleId
+    })
+    currentNetworkWatchExecution.value = execution
+    syncNetworkWatchFeedbackExecution(execution)
+    networkWatchEvidence.value = await fetchNetworkWatchExecutionEvidence(execution.id).catch(() => null)
+    monitorTesterUserId.value = execution.testerUserId || ''
+    const baselineSuffix = execution.dbBaselineError
+      ? `，baseline 采样失败：${execution.dbBaselineError}`
+      : execution.dbBaseline
+        ? '，已采集 DB baseline'
+        : ''
+    networkWatchLaunchMessage.value = `已开始监测 ${execution.caseId}，测试用户 ${execution.testerUserId || '未指定'}${baselineSuffix}`
+    scheduleNetworkWatchAutoProbe(2000)
+    void loadTestLifecycleStatus(true)
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : '启动用例监测失败'
+  } finally {
+    networkWatchExecutionBusy.value = false
+  }
+}
+
+async function updateMonitorExecutionStep(stepId?: string) {
+  const current = currentNetworkWatchExecution.value
+  if (!current) return
+  const step = (current.steps || []).find((item) => item.id === (stepId || selectedMonitorStepId.value))
+  if (!step) return
+  networkWatchStepBusy.value = true
+  networkWatchError.value = null
+  try {
+    currentNetworkWatchExecution.value = await updateNetworkWatchExecutionStep(current.id, {
+      currentStepId: step.id,
+      currentStepIndex: step.index,
+      currentStepTitle: step.title
+    })
+    selectedMonitorStepId.value = step.id
+    networkWatchLaunchMessage.value = `当前监测步骤已切到 S${step.index}：${step.title}`
+    networkWatchEvidence.value = await fetchNetworkWatchExecutionEvidence(current.id).catch(() => networkWatchEvidence.value)
+    scheduleNetworkWatchAutoProbe(800)
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : '切换监测步骤失败'
+  } finally {
+    networkWatchStepBusy.value = false
+  }
+}
+
+async function finishMonitorExecution(status: 'completed' | 'cancelled' = 'completed') {
+  const current = currentNetworkWatchExecution.value
+  if (!current) return
+  networkWatchExecutionBusy.value = true
+  networkWatchError.value = null
+  try {
+    currentNetworkWatchExecution.value = await finishNetworkWatchExecution(current.id, status)
+    syncNetworkWatchFeedbackExecution(currentNetworkWatchExecution.value)
+    networkWatchEvidence.value = currentNetworkWatchExecution.value
+      ? await fetchNetworkWatchExecutionEvidence(currentNetworkWatchExecution.value.id).catch(() => null)
+      : null
+    networkWatchLaunchMessage.value = status === 'cancelled' ? '已取消当前用例监测' : '已结束当前用例监测'
+    stopNetworkWatchAutoProbe()
+    void loadTestLifecycleStatus(true)
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : '结束用例监测失败'
+  } finally {
+    networkWatchExecutionBusy.value = false
+  }
+}
+
+function resetNetworkWatchFeedback(executionId = '') {
+  networkWatchFeedback.value = ''
+  networkWatchFeedbackAnalysis.value = null
+  networkWatchFeedbackExecutionId.value = executionId
+}
+
+function syncNetworkWatchFeedbackExecution(execution: NetworkWatchExecution | null) {
+  const nextId = execution?.id || ''
+  if (networkWatchFeedbackExecutionId.value !== nextId) resetNetworkWatchFeedback(nextId)
+}
+
+async function analyzeMonitorIssue() {
+  const execution = currentNetworkWatchExecution.value
+  const feedback = networkWatchFeedback.value.trim()
+  if (!execution || !feedback) return
+  networkWatchFeedbackBusy.value = true
+  networkWatchError.value = null
+  try {
+    networkWatchFeedbackAnalysis.value = await analyzeNetworkWatchIssue(execution.id, feedback)
+    networkWatchFeedbackExecutionId.value = execution.id
+    networkWatchEvidence.value = await fetchNetworkWatchExecutionEvidence(execution.id).catch(() => networkWatchEvidence.value)
+  } catch (e) {
+    networkWatchError.value = e instanceof Error ? e.message : '用例问题诊断失败'
+  } finally {
+    networkWatchFeedbackBusy.value = false
   }
 }
 
@@ -2400,23 +3828,6 @@ function onQuestionPaste(e: ClipboardEvent) {
   addQuestionFiles(images)
 }
 
-function feishuDocAttachmentMime(file: File): string {
-  const byType = (file.type || '').split(';')[0]?.trim().toLowerCase()
-  if (byType) return byType
-  const lower = file.name.toLowerCase()
-  if (lower.endsWith('.png')) return 'image/png'
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
-  if (lower.endsWith('.gif')) return 'image/gif'
-  if (lower.endsWith('.webp')) return 'image/webp'
-  if (lower.endsWith('.pdf')) return 'application/pdf'
-  if (lower.endsWith('.har')) return 'application/x-har'
-  if (lower.endsWith('.chls')) return 'application/x-charles-chls'
-  if (lower.endsWith('.saz')) return 'application/x-fiddler-saz'
-  if (lower.endsWith('.pcapng')) return 'application/x-pcapng'
-  if (lower.endsWith('.pcap') || lower.endsWith('.cap')) return 'application/x-pcap'
-  return 'application/octet-stream'
-}
-
 function normalizedTestCollaborationContext(): TestCollaborationContext {
   return inferredCollaborationContext.value
 }
@@ -2454,6 +3865,7 @@ function buildTestCaseAgentQuestion(): string {
     '- 按系统内置 autocase 流程生成测试用例。',
     '- 固定输出完整测试用例 HTML、完整测试用例 Markdown、脑图版 Markdown 三个文件。',
     '- 脑图版 Markdown 文件名必须以 -脑图版.md 结尾，用于 XMind 直接导入。',
+    '- 如果 PRD、技术文档或用户材料中包含 Figma 设计稿链接，脑图版 Markdown 必须结合设计稿线索补充页面入口、组件状态、按钮状态、弹窗/浮层、空态、异常态、返回/关闭和跨页面跳转测试点。',
     '- 文件名使用真实需求简称，不要使用 title、输出要求、测试用例等泛化词。',
     '',
     '### 需求与技术说明（可含链接、摘要或全文）',
@@ -2469,6 +3881,60 @@ function truncateTestcaseMarkdown(raw: string): string {
   return text.length > 120000 ? `${text.slice(0, 120000)}\n\n...（测试用例内容已截断）` : text
 }
 
+function siblingHtmlCaseName(markdownName: string): string {
+  return markdownName.replace(/-脑图版\.md$/i, '.html').replace(/\.md$/i, '.html')
+}
+
+function extractHtmlCasePanelSnippet(raw: string): string {
+  const text = raw.trim()
+  const panels: string[] = []
+  const panelRe = /<section[^>]+id=["'](?:flowPanel|sqlPanel)["'][\s\S]*?(?=<section[^>]+id=["'](?:flowPanel|sqlPanel|casePanel)["']|<script\b|<\/main>)/gi
+  for (const match of text.matchAll(panelRe)) {
+    panels.push(match[0])
+  }
+  const casesStart = text.search(/\b(?:const|let|var)\s+cases\s*=/)
+  if (casesStart >= 0) {
+    const after = text.slice(casesStart)
+    const endMatch = after.search(/\n\s*\];/)
+    const snippet = endMatch > 0 ? after.slice(0, endMatch + after.slice(endMatch).indexOf('];') + 2) : after.slice(0, 90000)
+    const combined = [...panels, snippet].filter(Boolean).join('\n\n<!-- execution-context-break -->\n\n')
+    return combined.length > 120000 ? `${combined.slice(0, 120000)}\n\n/* HTML 执行上下文已截断 */` : combined
+  }
+  const panelStart = text.search(/<section[^>]+id=["']casePanel["']/i)
+  if (panelStart >= 0) {
+    const after = text.slice(panelStart)
+    const endMatch = after.search(/<\/section>\s*<\/main>|<\/main>/i)
+    const snippet = endMatch > 0 ? after.slice(0, endMatch) : after.slice(0, 90000)
+    const combined = [...panels, snippet].filter(Boolean).join('\n\n<!-- execution-context-break -->\n\n')
+    return combined.length > 120000 ? `${combined.slice(0, 120000)}\n\n<!-- HTML 执行上下文已截断 -->` : combined
+  }
+  const fallback = panels.length ? panels.join('\n\n<!-- execution-context-break -->\n\n') : text
+  return fallback.length > 60000 ? `${fallback.slice(0, 60000)}\n\n<!-- HTML 原文已截断 -->` : fallback
+}
+
+async function buildSiblingHtmlCaseContext(selected: TestcaseReportFile): Promise<string> {
+  const htmlName = siblingHtmlCaseName(selected.name)
+  if (!htmlName || htmlName === selected.name) return ''
+  try {
+    const html = await fetchTestcaseFileText(htmlName, 'html')
+    const htmlPath = selected.path.replace(/-脑图版\.md$/i, '.html').replace(/\.md$/i, '.html')
+    return [
+      `同名 HTML 用例：${htmlName}`,
+      `HTML 文件路径：${htmlPath}`,
+      '',
+      '#### HTML 测试用例区（包含流程梳理 / 库表 SQL / 测试用例 Tab 执行上下文）',
+      '```html',
+      extractHtmlCasePanelSnippet(html) || '（HTML 用例区为空）',
+      '```'
+    ].join('\n')
+  } catch {
+    return [
+      `同名 HTML 用例：${htmlName}`,
+      'HTML 用例区：未读取到同名 HTML，后端会尝试从测试用例目录兜底读取。'
+    ].join('\n')
+  }
+}
+
 async function buildTestcaseCaseFileContext(): Promise<string> {
   if (testcaseCaseFilesError.value) {
     return `测试用例目录读取失败：${testcaseCaseFilesError.value}`
@@ -2478,6 +3944,7 @@ async function buildTestcaseCaseFileContext(): Promise<string> {
     return `测试用例目录：${testcaseReportsDir.value}\n当前未选择 .md 测试用例文件。`
   }
   const content = truncateTestcaseMarkdown(await fetchTestcaseFileText(selected.name, 'md'))
+  const htmlContext = await buildSiblingHtmlCaseContext(selected)
   return [
     `测试用例目录：${testcaseReportsDir.value}`,
     `已选择 Markdown 用例：${selected.name}`,
@@ -2487,17 +3954,20 @@ async function buildTestcaseCaseFileContext(): Promise<string> {
     '#### Markdown 原文',
     '```markdown',
     content || '（文件为空）',
-    '```'
+    '```',
+    '',
+    htmlContext
   ].join('\n')
 }
 
 async function buildExecuteAgentQuestion(): Promise<string> {
   const extra = question.value.trim()
   return [
-    '【任务】测试用例执行与问题分析：请结合当前仓库上下文、上方前端/后端分支匹配结果、用户说明，以及桌面 Obsidian 测试用例 Markdown，判断执行链路是否有问题。',
+    '【任务】测试用例执行与问题分析：请结合当前仓库上下文、上方前端/后端分支匹配结果、用户说明，以及桌面 Obsidian 完整测试用例，判断执行链路是否有问题。',
     '',
     '### 分析要求',
-    '- 先解析下方已选择 Markdown 测试用例原文，提炼用例范围、前置条件、步骤和预期结果。',
+    '- 先解析下方已选择完整测试用例；优先使用 Markdown 正式用例，必要时对接同名 HTML 的「测试用例」Tab 数据，提炼用例范围、前置条件、步骤和预期结果。',
+    '- 用例 ID 支持 TC_PIC_001、TC_001、FE_001、BE_001、E2E_001 等格式，不要只识别 TC-001。',
     '- 结合界面传入的前端分支、后端分支或多应用分支上下文，检查代码实现/配置/脚本/接口契约是否支撑这些用例执行。',
     '- 尽量执行仓库中可运行的自动化检查/测试命令；若测试依赖环境、账号或外部服务无法运行，改为静态验证并在报告中说明阻塞原因。',
     '- 最后必须生成一个 HTML 格式测试执行报告，写入测试用例目录。',
@@ -2506,11 +3976,11 @@ async function buildExecuteAgentQuestion(): Promise<string> {
     '- 表格必须放进横向滚动容器，结论表至少包含用例 ID、模块/场景、结论、验证方式、证据、备注/人工补测；所有 th/td/li/code/pre/small 必须可换行，避免长路径、命令、枚举串撑破页面。',
     '- 不要输出浏览器默认样式、纯 Markdown 转 HTML 或简单文档流；报告要像可直接归档/评审的测试执行工作台。',
     '',
-    '### 已选择的 Obsidian Markdown 用例',
+    '### 已选择的 Obsidian 完整测试用例',
     await buildTestcaseCaseFileContext(),
     '',
     '### 用户说明',
-    extra || '（请结合所选 Markdown 用例与代码理解）',
+    extra || '（请结合所选完整测试用例与代码理解）',
   ].join('\n')
 }
 
@@ -2551,8 +4021,9 @@ function buildDefectSubmitAgentQuestion(): string {
     `应用：${branchMatchedApps.value.length ? '多应用上下文' : appChosen.value || '未指定'}`,
     `后端分支：${backendBranch.value.trim() || '未填写'}`,
     `前端分支：${frontendBranch.value.trim() || '未填写'}`,
+    branchRequirementContextLine(),
     branchMatchedApps.value.length
-      ? `匹配应用：${branchMatchedApps.value.map((x) => `${x.app}${x.backendBranch ? ` 后端=${x.backendBranch}` : ''}${x.frontendBranch ? ` 前端=${x.frontendBranch}` : ''}`).join('；')}`
+      ? `匹配应用：${branchMatchedApps.value.map(branchAppContextText).join('；')}`
       : '匹配应用：无',
     '',
     '### 用户补充',
@@ -2584,8 +4055,9 @@ function buildStandaloneDefectPayload(): ReportDefectPayload {
     `应用：${branchMatchedApps.value.length ? '多应用上下文' : appChosen.value || '未指定'}`,
     `后端分支：${backendBranch.value.trim() || '未填写'}`,
     `前端分支：${frontendBranch.value.trim() || '未填写'}`,
+    branchRequirementContextLine(),
     branchMatchedApps.value.length
-      ? `匹配应用：${branchMatchedApps.value.map((x) => `${x.app}${x.backendBranch ? ` 后端=${x.backendBranch}` : ''}${x.frontendBranch ? ` 前端=${x.frontendBranch}` : ''}`).join('；')}`
+      ? `匹配应用：${branchMatchedApps.value.map(branchAppContextText).join('；')}`
       : ''
   ].filter(Boolean).join('\n')
   const sourceText = [userInput, currentAnalysis, recentChat].filter(Boolean).join('\n\n')
@@ -2604,10 +4076,81 @@ function buildStandaloneDefectPayload(): ReportDefectPayload {
     module: branchMatchedApps.value.length ? branchMatchedApps.value.map((x) => x.app).join('；') : appChosen.value || '',
     description,
     evidence: [userInput ? `用户补充：${userInput}` : '', currentAnalysis ? `当前分析结论：${currentAnalysis}` : ''].filter(Boolean).join('\n\n'),
-    reproduceSteps: userInput,
-    defectAnalysis: currentAnalysis,
-    codePath: sourceText.match(/(?:[\w.-]+\/)+(?:[\w.$-]+\.)+(?:java|kt|ts|tsx|js|jsx|vue|go|py|xml|sql|md)/i)?.[0] || '',
-    severity: ''
+	    reproduceSteps: userInput,
+	    defectAnalysis: currentAnalysis,
+	    codePath: sourceText.match(/(?:[\w.-]+\/)+(?:[\w.$-]+\.)+(?:java|kt|ts|tsx|js|jsx|vue|go|py|xml|sql|md)/i)?.[0] || '',
+	    storyId: executionMappedRequirement.value?.storyId || branchMatchedRequirement.value?.storyId || '',
+	    requirementHint: branchMatchedRequirement.value?.storyId
+	      ? branchMatchedRequirement.value.storyTitle || branchMatchedRequirement.value.requirementTitle || ''
+	      : branchMatchedRequirement.value?.documentTitle || branchMatchedRequirement.value?.requirementTitle || '',
+	    owner: executionMappedRequirement.value?.owner || branchMatchedRequirement.value?.owner || '',
+	    backendBranch: backendBranch.value.trim(),
+	    frontendBranch: frontendBranch.value.trim(),
+	    tester: '王成军',
+	    severity: executionMappedRequirement.value?.severity || ''
+	  }
+	}
+
+async function refreshExecutionMappedRequirement() {
+  const currentAnalysis = displayedAssistant.value.trim() || analysis.value.trim()
+  const userInput = question.value.trim()
+  if (!currentAnalysis && !userInput && !chatMessages.value.length) {
+    executionMappedRequirement.value = null
+    executionMappedRequirementError.value = null
+    return
+  }
+  executionMappedRequirementLoading.value = true
+  executionMappedRequirementError.value = null
+  try {
+    const payload = {
+      ...buildStandaloneDefectPayload(),
+      dryRun: true
+    }
+    const data = await submitReportDefect(payload)
+    const autoFill = data.autoFill || {}
+    const next = {
+      storyId: data.payload?.storyId || data.storyId || '',
+      storyTitle:
+        data.payload?.storyTitle ||
+        data.payload?.storyName ||
+        reportDefectStringField(autoFill.storyName) ||
+        reportDefectStringField(autoFill.storyTitle) ||
+        '',
+      storyName: data.payload?.storyName || reportDefectStringField(autoFill.storyName),
+      storyAutoNumber: data.payload?.storyAutoNumber || reportDefectStringField(autoFill.storyAutoNumber),
+      owner: data.payload?.owner || data.owner || '',
+      ownerName: data.payload?.ownerName || reportDefectStringField(autoFill.ownerName),
+      severity: data.payload?.severity || data.severity || '',
+      source: data.matchedRule ? '前次用例执行映射规则' : data.autoFill ? '前次用例执行自动补齐' : '前次用例执行上下文'
+    }
+    executionMappedRequirement.value = next.storyId || next.owner || next.severity ? next : null
+  } catch (e) {
+    const err = e as Error & { data?: ReportDefectResponse }
+    const payload = err.data?.payload
+    const autoFill = err.data?.autoFill || {}
+    if (payload?.storyId || payload?.owner || payload?.severity) {
+      executionMappedRequirement.value = {
+        storyId: payload.storyId || '',
+        storyTitle:
+          payload.storyTitle ||
+          payload.storyName ||
+          reportDefectStringField(autoFill.storyName) ||
+          reportDefectStringField(autoFill.storyTitle) ||
+          '',
+        storyName: payload.storyName || reportDefectStringField(autoFill.storyName),
+        storyAutoNumber: payload.storyAutoNumber || reportDefectStringField(autoFill.storyAutoNumber),
+        owner: payload.owner || '',
+        ownerName: payload.ownerName || reportDefectStringField(autoFill.ownerName),
+        severity: payload.severity || '',
+        source: '前次用例执行映射预览'
+      }
+      executionMappedRequirementError.value = null
+    } else {
+      executionMappedRequirement.value = null
+      executionMappedRequirementError.value = '未从前次用例执行映射到需求'
+    }
+  } finally {
+    executionMappedRequirementLoading.value = false
   }
 }
 
@@ -2634,7 +4177,14 @@ async function submitStandaloneDefect() {
   }
   loading.value = true
   try {
-    const payload = buildStandaloneDefectPayload()
+    const lifecycleId = await ensureCurrentTestLifecycle('defect-submit', { allowDefectSubmit: true })
+    const payload = {
+      ...buildStandaloneDefectPayload(),
+      lifecycleId,
+      caseId: currentNetworkWatchExecution.value?.caseId || testcaseExecuteTask.value?.currentCaseId || '',
+      defectReady: true,
+      manualConfirmed: true
+    }
     const data = await submitReportDefect(payload)
     const resultText = buildReportDefectResultText(data)
     analysis.value = resultText
@@ -2679,100 +4229,6 @@ function buildScriptRecordingAgentQuestion(): string {
     '### 用户补充',
     body || '（未指定输入源；请按 skill 先询问业务链路输入源，默认推荐 Whistle 实时抓包）'
   ].join('\n')
-}
-
-function buildFeishuDocResultText(data: FeishuDocGenerateResponse): string {
-  const lines = [
-    `已${data.mode === 'append' ? '更新' : '创建'}飞书文档：${data.title}`,
-    '',
-    `[打开飞书文档](${data.url})`,
-    data.message ? `\n${data.message}` : ''
-  ].filter(Boolean)
-  const media = data.insertedMedia ?? []
-  if (media.length) {
-    lines.push('')
-    lines.push('图片 / 附件处理：')
-    for (const item of media) {
-      const status = item.pending ? '后台插入中' : item.ok ? '已插入' : '未插入'
-      lines.push(`- ${status}：${item.filename}${item.error ? `（${item.error}）` : ''}`)
-    }
-  }
-  return lines.join('\n')
-}
-
-async function insertFeishuDocImagesInBackground(doc: string, files: File[]) {
-  const imageFiles = files.filter((file) => feishuDocAttachmentMime(file).startsWith('image/'))
-  if (!doc || !imageFiles.length) return
-  try {
-    const payload = await filesToAnalyzePayload(imageFiles)
-    const data = await insertFeishuDocMedia({ doc, attachments: payload })
-    const summary = data.message || '图片后台插入完成'
-    notice.value = notice.value ? `${notice.value}；${summary}` : summary
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : '图片后台插入失败'
-    notice.value = notice.value ? `${notice.value}；图片后台插入失败：${msg}` : `图片后台插入失败：${msg}`
-  }
-}
-
-async function runFeishuDocGenerate() {
-  error.value = null
-  chatError.value = null
-  notice.value = null
-  testcaseGenerateTask.value = null
-  testcaseExecuteTask.value = null
-  stopTestcaseGeneratePolling()
-  stopTestcaseExecutePolling()
-  const qUser = question.value.trim()
-  if (!qUser && !analysis.value.trim() && !chatMessages.value.length && !questionAttachments.value.length) {
-    error.value = '当前没有可生成文档的素材；请先分析问题，或在下方补充文档主题/标题/素材。'
-    return
-  }
-  loading.value = true
-  const currentAnalysis = displayedAssistant.value.trim() || analysis.value.trim()
-  analysis.value = ''
-  sqlBlocks.value = []
-  sqlRunResults.value = {}
-  metaMode.value = ''
-  kbMatchDetails.value = null
-  try {
-    const attachedFiles = questionAttachments.value.map((x) => x.file)
-    const attachmentsPayload =
-      attachedFiles.length > 0
-        ? attachedFiles.map((file) => ({
-            filename: file.name,
-            mimeType: feishuDocAttachmentMime(file),
-            dataBase64: ''
-          }))
-        : undefined
-    const data = await generateFeishuDoc({
-      question: qUser,
-      targetDoc: selectedFeishuDocUrl.value || undefined,
-      analysis: currentAnalysis,
-      messages: chatMessages.value.slice(-30),
-      app: branchMatchedApps.value.length ? '多应用上下文' : appChosen.value || '',
-      backendBranch: backendBranch.value.trim(),
-      frontendBranch: frontendBranch.value.trim(),
-      branchMatchedApps: branchMatchedApps.value,
-      attachments: attachmentsPayload
-    })
-    rememberFeishuDocLink({ url: data.url, title: data.title })
-    const resultText = buildFeishuDocResultText(data)
-    analysis.value = resultText
-    metaMode.value = 'feishu-doc-direct'
-    chatMessages.value = [
-      ...chatMessages.value,
-      { role: 'user', content: qUser || '生成飞书文档' },
-      { role: 'assistant', content: resultText }
-    ]
-    activeTurnIndex.value = conversationTurns.value.length - 1
-    questionAttachments.value = []
-    notice.value = data.message || '已通过飞书文档直连接口完成'
-    void insertFeishuDocImagesInBackground(data.documentId || data.url, attachedFiles)
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : '生成飞书文档失败'
-  } finally {
-    loading.value = false
-  }
 }
 
 function formatKbSqlSnippetsForAgent(sql: SqlSnippet[]): string {
@@ -2879,14 +4335,14 @@ async function refreshMarketingDefectsAndAssess() {
 async function assessSelectedTestcaseRisk() {
   const selected = selectedTestcaseCaseFile()
   if (!selected) {
-    testRiskError.value = '请先选择一份 Markdown 用例。'
+    testRiskError.value = '请先选择一份完整测试用例。'
     return
   }
   try {
     const testcaseMarkdown = await fetchTestcaseFileText(selected.name, 'md')
     await runTestRiskAssessment({ testcaseMarkdown })
   } catch (e) {
-    testRiskError.value = e instanceof Error ? e.message : '读取 Markdown 用例失败'
+    testRiskError.value = e instanceof Error ? e.message : '读取完整测试用例失败'
   }
 }
 
@@ -2910,18 +4366,27 @@ async function beginAnalyze() {
   }
   if (testCaseTab.value === 'defect') {
     if (!qUser && !analysis.value.trim() && !chatMessages.value.length && !questionAttachments.value.length) {
-      error.value = '当前没有可整理的分析结论；请先分析问题，或在下方简单描述要提交的缺陷。'
+      error.value = defectWorkspaceMode.value === 'submit'
+        ? '当前没有可整理的分析结论；请先分析问题，或在下方简单描述要提交的缺陷。'
+        : '请描述要查询的缺陷现象、关键词、需求、模块或历史问题。'
       return
     }
-    void submitStandaloneDefect()
-    return
-  }
-  if (testCaseTab.value === 'doc') {
-    if (!qUser && !analysis.value.trim() && !chatMessages.value.length && !questionAttachments.value.length) {
-      error.value = '当前没有可生成文档的素材；请先分析问题，或在下方补充文档主题/标题/素材。'
+    if (defectWorkspaceMode.value === 'submit') {
+      void submitStandaloneDefect()
       return
     }
-    void runFeishuDocGenerate()
+    await runAnalyze({
+      agentQuestion: [
+        '【任务】查询缺陷线索，不要创建、提交或修改飞书缺陷。',
+        '',
+        '请结合当前输入、历史线上缺陷/风险模式、已有分析结论和分支上下文，输出：',
+        '1. 可能相关的历史缺陷或风险模式；',
+        '2. 建议检索关键词、模块、需求和经办人线索；',
+        '3. 如果需要提交缺陷，还缺哪些证据字段。',
+        '',
+        qUser
+      ].filter(Boolean).join('\n')
+    })
     return
   }
   if (testCaseTab.value === 'generate') {
@@ -2949,22 +4414,31 @@ async function beginAnalyze() {
     await submitAgileCaseUpload()
     return
   }
+  if (testCaseTab.value === 'data') {
+    await startCurrentTestDataPlan()
+    return
+  }
   if (testCaseTab.value === 'execute') {
-    if (!testcaseCaseFiles.value.length && !testcaseCaseFilesLoading.value) {
+    const hasServiceCaseAttachment = questionAttachments.value.some((item) => /\.(?:md|markdown|json|csv|xlsx|xmind)$/i.test(item.file.name))
+    if (!testcaseCaseFiles.value.length && !testcaseCaseFilesLoading.value && !hasServiceCaseAttachment) {
       await loadTestcaseCaseFiles()
     }
-    if (!selectedTestcaseCaseFile()) {
-      error.value = '请先选择一个 Markdown 测试用例。'
+    if (!selectedTestcaseCaseFile() && !(serviceTestEngine.value === 'service-agent' && hasServiceCaseAttachment)) {
+      error.value = serviceTestEngine.value === 'service-agent'
+        ? '请选择一个完整测试用例，或上传 .md/.json/.csv/.xlsx/.xmind 用例文件。'
+        : '请先选择一个完整测试用例。'
       return
     }
     let executeQuestion = ''
     try {
-      executeQuestion = await buildExecuteAgentQuestion()
       const selected = selectedTestcaseCaseFile()
-      const testcaseMarkdown = selected ? await fetchTestcaseFileText(selected.name, 'md') : ''
-      await runTestRiskAssessment({ testcaseMarkdown, silent: true })
+      if (selected) {
+        executeQuestion = await buildExecuteAgentQuestion()
+      } else {
+        executeQuestion = `【任务】使用上传的测试用例文件执行服务端测试准入。\n\n### 用户说明\n${qUser || '无'}`
+      }
     } catch (e) {
-      error.value = e instanceof Error ? e.message : '读取 Markdown 测试用例失败'
+      error.value = e instanceof Error ? e.message : '读取完整测试用例失败'
       return
     }
     void runAnalyze({
@@ -2992,32 +4466,256 @@ async function beginAnalyze() {
   void runAnalyze()
 }
 
+function testDataStageLabel(stage?: string): string {
+  if (stage === 'queued') return '排队中'
+  if (stage === 'collecting_context') return '本地知识检索'
+  if (stage === 'planning') return '生成计划'
+  if (stage === 'dry_run') return '校验计划'
+  if (stage === 'dry_run_complete') return '只读规划完成'
+  if (stage === 'awaiting_confirmation') return '等待 SIT 确认'
+  if (stage === 'executing') return '执行造数'
+  if (stage === 'complete') return '执行完成'
+  if (stage === 'blocked') return '存在阻塞'
+  if (stage === 'error') return '任务失败'
+  return '准备中'
+}
+
+function testDataTimingSummary(task?: TestDataTaskState | null): string {
+  const phases = task?.timings?.phases || {}
+  const labels: Record<string, string> = {
+    collecting_context: '检索',
+    planning: '规划',
+    dry_run: 'dry-run',
+    executing: '执行'
+  }
+  const parts = ['collecting_context', 'planning', 'dry_run', 'executing']
+    .filter((stage) => phases[stage]?.startedAt)
+    .map((stage) => `${labels[stage]} ${formatElapsedDuration(phases[stage].durationMs)}`)
+  return parts.join(' · ')
+}
+
+function testDataArtifactLabel(key: string): string {
+  const labels: Record<string, string> = {
+    context: '上下文',
+    lifecycle: '生命周期',
+    knowledge: '知识证据',
+    codeFacts: '代码事实',
+    plan: '造数计划',
+    dryRun: 'Dry-run',
+    executionSummary: '执行摘要',
+    verification: '验证证据',
+    rollback: '回滚方案'
+  }
+  return labels[key] || key
+}
+
+function applyTestDataResult(state: TestDataTaskState) {
+  if (state.status === 'running') return false
+  analysis.value = state.analysis || state.message
+  sqlBlocks.value = []
+  metaMode.value = 'test-data'
+  chatMessages.value = [
+    { role: 'user', content: testDataPromptEcho.value || state.planSummary.goal || '测试造数' },
+    { role: 'assistant', content: state.analysis || state.message }
+  ].filter((item) => item.content.trim())
+  activeTurnIndex.value = Math.max(0, chatMessages.value.length / 2 - 1)
+  if (state.status === 'error') error.value = state.error || state.message || '测试造数计划生成失败'
+  else if (state.status === 'blocked') error.value = state.error || state.message || '测试造数存在阻塞节点'
+  else notice.value = state.message || null
+  return true
+}
+
+function pollTestDataTask(taskId: string, attempt = 0) {
+  stopTestDataPolling()
+  testDataPollTimer = window.setTimeout(async () => {
+    try {
+      const state = await fetchTestDataTaskState(taskId)
+      testDataTask.value = state
+      if (state.status === 'running') {
+        pollTestDataTask(taskId, attempt + 1)
+        return
+      }
+      stopTaskProgressClock()
+      void loadTestLifecycleStatus(true)
+      if (testCaseTab.value === 'data') applyTestDataResult(state)
+      else notice.value = `${state.message}，切回“测试造数”查看详情。`
+    } catch (e) {
+      const message = e instanceof Error ? e.message : '测试造数状态查询失败'
+      if (attempt < 2) {
+        pollTestDataTask(taskId, attempt + 1)
+        return
+      }
+      stopTaskProgressClock()
+      error.value = message
+    }
+  }, attempt < 4 ? 700 : 1200)
+}
+
+async function startCurrentTestDataPlan() {
+  const goal = question.value.trim()
+  if (!goal && !questionAttachments.value.length) {
+    error.value = '请描述测试造数目标，或添加需求/用例附件。'
+    return
+  }
+  testDataActionBusy.value = true
+  testDataExecuteConfirmed.value = false
+  error.value = null
+  notice.value = null
+  stopTestDataPolling()
+  try {
+    const attachments = questionAttachments.value.length
+      ? await filesToAnalyzePayload(questionAttachments.value.map((item) => item.file))
+      : undefined
+    const lifecycleId = await ensureCurrentTestLifecycle('test-data')
+    testDataPromptEcho.value = goal || '根据附件准备测试数据'
+    const started = await startTestDataTask({
+      goal,
+      environment: serviceTestEnvironment.value,
+      lifecycleId,
+      useAppContext: bindAppContext.value && Boolean(branchMatchedApps.value.length || appChosen.value),
+      app: bindAppContext.value && !branchMatchedApps.value.length ? appChosen.value : '',
+      branch: branchMatchedApps.value.length ? 'multi' : branch.value.trim() || 'main',
+      branchAppContexts: bindAppContext.value ? branchMatchedApps.value : [],
+      requirementContext: currentLifecycleRequirement(),
+      collaborationContext: testCollaborationContext.value,
+      previousContext: {
+        analysis: analysis.value,
+        conversation: chatMessages.value
+      },
+      attachments,
+      modelId: selectedModelId.value
+    })
+    testDataTask.value = started
+    startTaskProgressClock()
+    pollTestDataTask(started.id)
+    void loadTestLifecycleStatus(true)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '测试造数任务启动失败'
+  } finally {
+    testDataActionBusy.value = false
+  }
+}
+
+async function executeCurrentTestData() {
+  const task = testDataTask.value
+  if (!task?.id || !task.executeAllowed || testDataActionBusy.value) return
+  if (!testDataExecuteConfirmed.value) {
+    error.value = '请先勾选确认，仅按当前 dry-run 计划在 SIT 执行造数。'
+    return
+  }
+  testDataActionBusy.value = true
+  error.value = null
+  notice.value = null
+  try {
+    const state = await executeTestDataTask(task.id, testDataExecuteNote.value.trim())
+    testDataTask.value = state
+    testDataExecuteConfirmed.value = false
+    testDataExecuteNote.value = ''
+    startTaskProgressClock()
+    pollTestDataTask(task.id)
+    void loadTestLifecycleStatus(true)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'SIT 测试造数执行失败'
+  } finally {
+    testDataActionBusy.value = false
+  }
+}
+
 function testcaseExecuteStageLabel(stage?: string): string {
   if (stage === 'queued') return '排队中'
   if (stage === 'preparing') return '准备上下文'
-  if (stage === 'running') return '批次执行中'
+  if (stage === 'normalizing') return '标准化用例'
+  if (stage === 'reviewing') return '快速复核'
+  if (stage === 'resolving') return '确认入口与预期'
+  if (stage === 'preparing_data') return '准备测试数据'
+  if (stage === 'compiling') return '编译执行清单'
+  if (stage === 'running') return '逐例执行中'
+  if (stage === 'awaiting_confirmation') return '等待确认'
   if (stage === 'finalizing') return '汇总报告中'
+  if (stage === 'report_blocked') return '报告门禁阻塞'
   if (stage === 'complete') return '执行完成'
+  if (stage === 'cancelled') return '已取消'
   if (stage === 'error') return '执行失败'
   return '执行中'
 }
 
+function testcaseGenerateStageLabel(stage?: string): string {
+  if (stage === 'queued') return '排队中'
+  if (stage === 'preflight') return '生成预检'
+  if (stage === 'running') return '生成中'
+  if (stage === 'rendering') return '本地渲染'
+  if (stage === 'validating') return '完整性校验'
+  if (stage === 'source-invalid') return '结构源待修复'
+  if (stage === 'artifact-invalid') return '产物门禁失败'
+  if (stage === 'early-gate') return '模板检查'
+  if (stage === 'finalizing') return '产物收尾'
+  if (stage === 'publishing') return '发布校验'
+  if (stage === 'complete') return '生成完成'
+  if (stage === 'error') return '生成失败'
+  return '生成中'
+}
+
 const testcaseExecuteProgressText = computed(() => {
   const task = testcaseExecuteTask.value
-  if (!task || !loading) return ''
+  if (!task || task.status !== 'running') return ''
   const stage = testcaseExecuteStageLabel(task.stage)
   const cases = task.testcaseCount ?? 0
   const doneCases = task.completedCases ?? 0
+  const smokeCases = task.smokeCaseCount ?? 0
   const batches = task.batchCount ?? 0
   const doneBatches = task.completedBatches ?? 0
   const detail =
     cases > 0
-      ? `已处理 ${doneCases}/${cases} 条`
+      ? task.engine === 'service-agent'
+        ? `服务端用例 ${doneCases}/${cases} 条${smokeCases ? ` · 冒烟子集 ${smokeCases} 条` : ''}${task.currentCaseId ? ` · 当前 ${task.currentCaseId}` : ''}`
+        : `已处理 ${doneCases}/${cases} 条`
       : batches > 0
         ? `已完成 ${doneBatches}/${batches} 个批次`
         : ''
   return [stage, detail, task.message || '正在生成分析结论…'].filter(Boolean).join(' · ')
 })
+
+function applyTestcaseGenerateResult(state: TestcaseExecuteTaskState) {
+  if (state.status !== 'complete' || !state.result) return false
+  const data = state.result
+  analysis.value = data.analysis
+  sqlBlocks.value = data.sql ?? []
+  metaMode.value = data.meta?.mode ?? ''
+  chatMessages.value = [
+    { role: 'user', content: testcaseGeneratePromptEcho.value || '测试用例生成' },
+    { role: 'assistant', content: data.analysis }
+  ].filter((m) => m.content.trim())
+  questionAttachments.value = []
+  notice.value = data.meta?.message ?? state.message ?? null
+  return true
+}
+
+function applyTestcaseExecuteResult(state: TestcaseExecuteTaskState) {
+  if (state.status !== 'complete' || !state.result) return false
+  const data = state.result
+  analysis.value = data.analysis
+  sqlBlocks.value = data.sql ?? []
+  metaMode.value = data.meta?.mode ?? ''
+  chatMessages.value = [
+    { role: 'user', content: testcaseExecutePromptEcho.value || '测试执行分析' },
+    { role: 'assistant', content: data.analysis }
+  ].filter((m) => m.content.trim())
+  notice.value = data.meta?.message ?? state.message ?? null
+  void refreshExecutionMappedRequirement()
+  return true
+}
+
+function applyCompletedTestcaseResultForActiveTab() {
+  if (testCaseTab.value === 'generate' && testcaseGenerateTask.value?.status === 'complete') {
+    applyTestcaseGenerateResult(testcaseGenerateTask.value)
+  }
+  if (testCaseTab.value === 'execute' && testcaseExecuteTask.value?.status === 'complete') {
+    applyTestcaseExecuteResult(testcaseExecuteTask.value)
+  }
+  if (testCaseTab.value === 'data' && testDataTask.value && testDataTask.value.status !== 'running') {
+    applyTestDataResult(testDataTask.value)
+  }
+}
 
 function pollTestcaseGenerateTask(taskId: string, attempt = 0) {
   stopTestcaseGeneratePolling()
@@ -3030,18 +4728,14 @@ function pollTestcaseGenerateTask(taskId: string, attempt = 0) {
         return
       }
       loading.value = false
+      void loadTestLifecycleStatus(true)
       stopTaskProgressClock()
       if (state.status === 'complete' && state.result) {
-        const data = state.result
-        analysis.value = data.analysis
-        sqlBlocks.value = data.sql ?? []
-        metaMode.value = data.meta?.mode ?? ''
-        chatMessages.value = [
-          { role: 'user', content: testcaseGeneratePromptEcho.value || '测试用例生成' },
-          { role: 'assistant', content: data.analysis }
-        ].filter((m) => m.content.trim())
-        questionAttachments.value = []
-        notice.value = data.meta?.message ?? state.message ?? null
+        if (testCaseTab.value === 'generate') {
+          applyTestcaseGenerateResult(state)
+        } else {
+          notice.value = state.result.meta?.message ?? state.message ?? '测试用例生成完成，切回“测试用例生成”查看结果。'
+        }
       } else if (state.status === 'error') {
         error.value = state.error || state.message || '测试用例生成失败'
       }
@@ -3076,41 +4770,88 @@ function pollTestcaseExecuteTask(taskId: string, attempt = 0) {
         return
       }
       loading.value = false
+      void loadTestLifecycleStatus(true)
       stopTaskProgressClock()
       if (state.status === 'complete' && state.result) {
-        const data = state.result
-        analysis.value = data.analysis
-        sqlBlocks.value = data.sql ?? []
-        metaMode.value = data.meta?.mode ?? ''
-        chatMessages.value = [
-          { role: 'user', content: testcaseExecutePromptEcho.value || '测试执行分析' },
-          { role: 'assistant', content: data.analysis }
-        ].filter((m) => m.content.trim())
-        notice.value = data.meta?.message ?? state.message ?? null
+        if (testCaseTab.value === 'execute') {
+          applyTestcaseExecuteResult(state)
+        } else {
+          notice.value = state.result.meta?.message ?? state.message ?? '测试执行完成，切回“测试用例执行”查看结果。'
+        }
+      } else if (state.status === 'awaiting_confirmation' || state.status === 'blocked') {
+        notice.value = state.message || '服务端测试已暂停，请确认下一步。'
+      } else if (state.status === 'cancelled') {
+        notice.value = state.message || '服务端测试已取消。'
       } else if (state.status === 'error') {
         error.value = state.error || state.message || '测试执行失败'
       }
     } catch (e) {
+      const msg = e instanceof Error ? e.message : '测试执行进度查询失败'
+      if (/不存在|已过期|状态已丢失|服务.*重启|410|404/i.test(msg)) {
+        loading.value = false
+        testcaseExecuteTask.value = null
+        stopTaskProgressClock()
+        error.value = '测试执行任务已丢失：后端服务可能刚刚重启，内存中的任务状态已清空。请重新点击“执行测试用例”。'
+        return
+      }
       if (attempt < 2) {
         pollTestcaseExecuteTask(taskId, attempt + 1)
         return
       }
       loading.value = false
       stopTaskProgressClock()
-      error.value = e instanceof Error ? e.message : '测试执行进度查询失败'
+      error.value = msg
     }
   }, attempt < 4 ? 900 : 1500)
+}
+
+async function resumeServiceTest(decision: 'continue_readonly' | 'confirm' | 'cancel') {
+  const task = testcaseExecuteTask.value
+  if (!task?.id || serviceTestResumeBusy.value) return
+  if (decision === 'confirm' && !serviceTestResumeNote.value.trim()) {
+    error.value = '确认当前外部操作前，请填写本次确认说明。'
+    return
+  }
+  serviceTestResumeBusy.value = true
+  error.value = null
+  try {
+    const state = await resumeTestcaseExecuteTask(task.id, {
+      decision,
+      note: serviceTestResumeNote.value.trim()
+    })
+    testcaseExecuteTask.value = state
+    serviceTestResumeNote.value = ''
+    if (state.status === 'running') {
+      loading.value = true
+      startTaskProgressClock()
+      pollTestcaseExecuteTask(task.id)
+    } else {
+      loading.value = false
+      notice.value = state.message || null
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '服务端测试续跑失败'
+  } finally {
+    serviceTestResumeBusy.value = false
+  }
 }
 
 async function runAnalyze(opts?: { agentQuestion?: string; kbQuestion?: string; taskMode?: 'testcase-generate' | 'testcase-execute' | 'defect-submit' | 'script-recording' }) {
   error.value = null
   chatError.value = null
   notice.value = null
-  testcaseExecuteTask.value = null
-  testcaseGenerateTask.value = null
-  stopTestcaseExecutePolling()
-  stopTestcaseGeneratePolling()
-  stopTaskProgressClock()
+  const isTestcaseGenerateTask = opts?.taskMode === 'testcase-generate'
+  const isTestcaseExecuteTask = opts?.taskMode === 'testcase-execute'
+  const isBackgroundTestcaseTask = isTestcaseGenerateTask || isTestcaseExecuteTask
+  if (isTestcaseGenerateTask) {
+    testcaseExecuteTask.value = null
+    stopTestcaseExecutePolling()
+    stopTaskProgressClock()
+  } else if (isTestcaseExecuteTask) {
+    testcaseGenerateTask.value = null
+    stopTestcaseGeneratePolling()
+    stopTaskProgressClock()
+  }
   const qUser = question.value.trim()
   const qAgent = (opts?.agentQuestion ?? qUser).trim()
   if (!qAgent && !questionAttachments.value.length) {
@@ -3197,10 +4938,11 @@ async function runAnalyze(opts?: { agentQuestion?: string; kbQuestion?: string; 
       opts?.taskMode === 'defect-submit' ||
       opts?.taskMode === 'script-recording'
 
-    if (opts?.taskMode === 'testcase-generate') {
+    if (isTestcaseGenerateTask) {
       testcaseExecuteTask.value = null
       stopTestcaseExecutePolling()
       testcaseGeneratePromptEcho.value = qUser || qAgent
+      const lifecycleId = await ensureCurrentTestLifecycle('testcase-generate')
       const started = await startTestcaseGenerate({
         app: !standaloneSkillMode && bindAppContext.value && !branchMatchedApps.value.length ? appChosen.value : '',
         branch: !standaloneSkillMode && branchMatchedApps.value.length ? 'multi' : branch.value.trim() || 'main',
@@ -3209,8 +4951,19 @@ async function runAnalyze(opts?: { agentQuestion?: string; kbQuestion?: string; 
         question: qAgent,
         useAppContext: !standaloneSkillMode && bindAppContext.value && Boolean(branchMatchedApps.value.length || appChosen.value),
         branchAppContexts: !standaloneSkillMode && bindAppContext.value ? branchMatchedApps.value : [],
-        attachments: attachmentsPayload
+        attachments: attachmentsPayload,
+        lifecycleId,
+        environment: serviceTestEnvironment.value,
+        requirementContext: {
+          storyId: branchMatchedRequirement.value?.storyId || '',
+          title: branchMatchedRequirement.value?.storyTitle || branchMatchedRequirement.value?.requirementTitle || '',
+          url: branchMatchedRequirement.value?.storyUrl || branchMatchedRequirement.value?.documentUrl || '',
+          prdUrl: generatePrdLink.value.trim(),
+          techDocUrl: generateTechDocLink.value.trim(),
+          notes: testCollaborationContext.value.changeSummary || qUser.slice(0, 1200)
+        }
       })
+      void loadTestLifecycleStatus(true)
       testcaseGenerateTask.value = {
         ...started,
         testcaseCount: 0,
@@ -3225,10 +4978,11 @@ async function runAnalyze(opts?: { agentQuestion?: string; kbQuestion?: string; 
       return
     }
 
-    if (opts?.taskMode === 'testcase-execute') {
+    if (isTestcaseExecuteTask) {
       testcaseGenerateTask.value = null
       stopTestcaseGeneratePolling()
       testcaseExecutePromptEcho.value = qUser || qAgent
+      const lifecycleId = await ensureCurrentTestLifecycle('testcase-execute')
       const started = await startTestcaseExecute({
         app: !standaloneSkillMode && bindAppContext.value && !branchMatchedApps.value.length ? appChosen.value : '',
         branch: !standaloneSkillMode && branchMatchedApps.value.length ? 'multi' : branch.value.trim() || 'main',
@@ -3236,8 +4990,20 @@ async function runAnalyze(opts?: { agentQuestion?: string; kbQuestion?: string; 
         modelId: selectedModelId.value,
         question: qAgent,
         useAppContext: !standaloneSkillMode && bindAppContext.value && Boolean(branchMatchedApps.value.length || appChosen.value),
-        branchAppContexts: !standaloneSkillMode && bindAppContext.value ? branchMatchedApps.value : []
+        branchAppContexts: !standaloneSkillMode && bindAppContext.value ? branchMatchedApps.value : [],
+        attachments: attachmentsPayload,
+        executionEngine: serviceTestEngine.value,
+        environment: serviceTestEnvironment.value,
+        requirementContext: branchMatchedRequirement.value
+          ? {
+              storyId: branchMatchedRequirement.value.storyId || '',
+              url: branchMatchedRequirement.value.storyUrl || branchMatchedRequirement.value.documentUrl || '',
+              title: branchMatchedRequirement.value.storyTitle || branchMatchedRequirement.value.requirementTitle || ''
+            }
+          : undefined,
+        lifecycleId
       })
+      void loadTestLifecycleStatus(true)
       testcaseExecuteTask.value = {
         ...started,
         testcaseCount: 0,
@@ -3293,7 +5059,7 @@ async function runAnalyze(opts?: { agentQuestion?: string; kbQuestion?: string; 
   } finally {
     if (!keepLoadingForBackgroundTask) {
       loading.value = false
-      stopTaskProgressClock()
+      if (!testcaseGenerateRunning.value && !testcaseExecuteRunning.value) stopTaskProgressClock()
     }
   }
 }
@@ -3411,6 +5177,41 @@ function copySelectedTimestampSelection(event?: MouseEvent | KeyboardEvent) {
   void copyTimestampValue(value, value.length >= 13 ? '毫秒级时间戳' : '秒级时间戳')
 }
 
+function userGroupEnvironmentLabel(environment: string): string {
+  return environment === 'uat' ? 'UAT' : 'SIT'
+}
+
+function filteredUserGroupMatches(environment: UserGroupEnvironmentResult) {
+  const keyword = userGroupResultSearch.value.trim().toLowerCase()
+  if (!keyword) return environment.matched
+  return environment.matched.filter((group) =>
+    [group.id, group.name, group.description].some((value) => String(value || '').toLowerCase().includes(keyword))
+  )
+}
+
+function formatUserGroupCheckedAt(value: string): string {
+  const timestamp = new Date(value).getTime()
+  return Number.isNaN(timestamp) ? value : formatToolDateTime(timestamp)
+}
+
+async function runUserGroupValidation() {
+  const userId = userGroupUserId.value.trim()
+  userGroupError.value = null
+  if (!/^[1-9]\d{0,18}$/.test(userId)) {
+    userGroupError.value = '请输入有效的数字用户 ID'
+    return
+  }
+  userGroupLoading.value = true
+  userGroupResultSearch.value = ''
+  try {
+    userGroupResult.value = await validateUserGroups(userId)
+  } catch (e) {
+    userGroupError.value = e instanceof Error ? e.message : '用户分群校验失败'
+  } finally {
+    userGroupLoading.value = false
+  }
+}
+
 const kbCopyNotice = ref<string | null>(null)
 const kbSaving = ref(false)
 let kbCopyTimer: ReturnType<typeof setTimeout> | undefined
@@ -3503,8 +5304,9 @@ function knowledgeIngestPathLabel(pathValue?: string): string {
 function knowledgeIngestPreviewNotice(out: KnowledgeIngestResponse): string {
   const action = knowledgeIngestActionText(out.action)
   const target = out.targetFile || out.targetPath || '待识别'
+  const prefix = out.message ? `${out.message}。` : ''
   if (out.duplicate) return `这段内容已沉淀过，目标：${target}，不会重复写入。`
-  return `已生成归属预览，尚未写入。准备${action}：${target}`
+  return `${prefix}已生成归属预览，尚未写入。准备${action}：${target}`
 }
 
 function knowledgeIngestWriteButtonText(): string {
@@ -3681,7 +5483,7 @@ async function copyKnowledgeIngestPreview() {
           :class="{ 'analysis-body--hero-latest': isViewingLatest && conversationTurns.length > 0 }"
         >
           <p v-if="!hasDisplayedConclusion" class="empty">提交问题后，结论会显示在这里。</p>
-          <div v-else-if="loading && !displayedAssistant.trim()" class="analysis-loading">
+	          <div v-else-if="activeAnalysisLoading && !displayedAssistant.trim()" class="analysis-loading">
             <span class="spinner" aria-hidden="true" />
             <div class="analysis-loading-copy">
               <strong>{{ analysisLoadingTitle }}</strong>
@@ -3920,6 +5722,16 @@ async function copyKnowledgeIngestPreview() {
                 <button
                   type="button"
                   role="tab"
+                  class="testcase-tab testcase-tab--data"
+                  :class="{ 'testcase-tab--active': testCaseTab === 'data' }"
+                  :aria-selected="testCaseTab === 'data'"
+                  @click="toggleTestCaseTab('data')"
+                >
+                  测试造数
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   class="testcase-tab testcase-tab--recording"
                   :class="{ 'testcase-tab--active': testCaseTab === 'recording' }"
                   :aria-selected="testCaseTab === 'recording'"
@@ -3960,16 +5772,6 @@ async function copyKnowledgeIngestPreview() {
                 <button
                   type="button"
                   role="tab"
-                  class="testcase-tab testcase-tab--doc"
-                  :class="{ 'testcase-tab--active': testCaseTab === 'doc' }"
-                  :aria-selected="testCaseTab === 'doc'"
-                  @click="toggleTestCaseTab('doc')"
-                >
-                  生成飞书文档
-                </button>
-                <button
-                  type="button"
-                  role="tab"
                   class="testcase-tab testcase-tab--tools"
                   :class="{ 'testcase-tab--active': testCaseTab === 'tools' }"
                   :aria-selected="testCaseTab === 'tools'"
@@ -3983,7 +5785,7 @@ async function copyKnowledgeIngestPreview() {
                   class="testcase-tab testcase-tab--direct"
                   :class="{ 'testcase-tab--active': testCaseTab === 'none' }"
                   :aria-selected="testCaseTab === 'none'"
-                  @click="testCaseTab = 'none'"
+                  @click="switchTestCaseTab('none')"
                 >
                   直接沟通
                 </button>
@@ -3994,9 +5796,34 @@ async function copyKnowledgeIngestPreview() {
                   type="file"
                   class="question-file-input"
                   multiple
-                  accept=".pdf,.har,.chls,.saz,.pcap,.pcapng,.cap,application/pdf,application/json,application/octet-stream,image/jpeg,image/png,image/gif,image/webp"
+                  accept=".pdf,.har,.chls,.saz,.pcap,.pcapng,.cap,.md,.markdown,.json,.csv,.xlsx,.xmind,application/pdf,application/json,application/octet-stream,text/markdown,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,image/jpeg,image/png,image/gif,image/webp"
                   @change="onQuestionFileChange"
                 />
+              </div>
+            </div>
+            <div
+              v-if="testLifecycleLoading || testLifecycleStatus?.context"
+              class="test-lifecycle-strip"
+              :class="{ 'test-lifecycle-strip--not-ready': testLifecycleStatus && !testLifecycleStatus.ready }"
+              aria-label="测试生命周期状态"
+            >
+              <div class="test-lifecycle-meta">
+                <strong>{{ testLifecycleStatus?.summary?.requirementTitle || '当前测试生命周期' }}</strong>
+                <span>{{ testLifecycleStatus?.context?.environment?.toUpperCase() || 'SIT' }}</span>
+                <code v-if="testLifecycleStatus?.context?.lifecycleId">{{ testLifecycleStatus.context.lifecycleId }}</code>
+                <span v-else>载入中…</span>
+              </div>
+              <div v-if="lifecycleStageItems.length" class="test-lifecycle-stages">
+                <span
+                  v-for="stage in lifecycleStageItems"
+                  :key="stage.key"
+                  class="test-lifecycle-stage"
+                  :class="`test-lifecycle-stage--${stage.status}`"
+                  :title="`${stage.label}：${stage.status}`"
+                >
+                  <i aria-hidden="true"></i>
+                  {{ stage.label }}
+                </span>
               </div>
             </div>
             <div v-if="testCaseTab === 'reports'" class="testcase-report-panel">
@@ -4083,15 +5910,142 @@ async function copyKnowledgeIngestPreview() {
               <div class="monitor-head">
                 <div>
                   <h3>实时主动监测</h3>
-                  <p>通过 `network-watch-service` 查看代理、浏览器、候选事故、AI 草稿和飞书提单结果。</p>
+                  <p>{{ currentNetworkWatchExecution ? '正在自动采集当前用例的流量、异常和落库证据。' : '勾选 HTML 用例后自动开始监测。' }}</p>
                 </div>
-                <button type="button" class="btn ghost sm" :disabled="networkWatchLoading" @click="loadNetworkWatchDashboard">
-                  {{ networkWatchLoading ? '刷新中…' : '刷新' }}
-                </button>
+                <div class="monitor-head-actions">
+                  <span class="monitor-service-state" :class="{ 'monitor-service-state--ok': networkWatchHealth?.ok }">
+                    {{ networkWatchHealth?.ok ? '监测服务正常' : '监测服务检查中' }}
+                  </span>
+                  <button type="button" class="btn ghost sm" :disabled="networkWatchLoading" @click="loadNetworkWatchDashboard">
+                    {{ networkWatchLoading ? '刷新中…' : '刷新' }}
+                  </button>
+                </div>
               </div>
               <p v-if="networkWatchError" class="alert testcase-report-error">{{ networkWatchError }}</p>
               <p v-else-if="networkWatchLaunchMessage" class="notice">{{ networkWatchLaunchMessage }}</p>
-              <div class="monitor-launch-row">
+              <section class="monitor-context-card">
+                <div class="monitor-card-head">
+                  <div>
+                    <h4>执行上下文</h4>
+                    <p class="field-hint">当前执行和自动监测策略。</p>
+                  </div>
+                  <button v-if="!currentNetworkWatchExecution" type="button" class="btn ghost sm" :disabled="networkWatchIndexRefreshing" @click="refreshTestcaseMonitorIndex">
+                    {{ networkWatchIndexRefreshing ? '刷新中…' : '刷新索引' }}
+                  </button>
+                </div>
+                <div v-if="currentNetworkWatchExecution?.status === 'active'" class="monitor-active-context">
+                  <div class="monitor-active-case">
+                    <span class="monitor-active-case-id">{{ currentNetworkWatchExecution.caseId }}</span>
+                    <strong>{{ currentNetworkWatchExecution.caseTitle }}</strong>
+                  </div>
+                  <div class="monitor-active-meta">
+                    <span>测试用户 {{ currentNetworkWatchExecution.testerUserId || '未指定' }}</span>
+                    <span>监测点 {{ currentNetworkWatchExecution.watchPoints.length }}</span>
+                    <span v-if="networkWatchProbeReason">{{ networkWatchProbeReason }}</span>
+                    <span v-else-if="networkWatchLastProbeReason">{{ networkWatchLastProbeReason }}</span>
+                  </div>
+                  <div v-if="currentNetworkWatchExecution.currentStepTitle" class="monitor-active-step">
+                    <span>自动识别阶段</span>
+                    <strong>S{{ currentNetworkWatchExecution.currentStepIndex || 1 }} {{ currentNetworkWatchExecution.currentStepTitle }}</strong>
+                  </div>
+                  <button type="button" class="btn ghost sm" :disabled="networkWatchExecutionBusy" @click="finishMonitorExecution('completed')">
+                    {{ networkWatchExecutionBusy ? '处理中…' : '结束执行' }}
+                  </button>
+                </div>
+                <div v-else class="monitor-context-form">
+                  <div class="monitor-suggestion-panel">
+                    <div class="monitor-suggestion-head">
+                      <span>候选用例</span>
+                      <button type="button" class="btn ghost sm" :disabled="networkWatchCaseSuggestionLoading" @click="refreshNetworkWatchCaseSuggestions">
+                        {{ networkWatchCaseSuggestionLoading ? '识别中…' : '按最近流量识别' }}
+                      </button>
+                    </div>
+                    <div class="monitor-auto-context-state">
+                      <span :class="{ 'monitor-auto-context-state--ready': networkWatchAutoContextStatus?.decision.ready }">
+                        {{ networkWatchAutoContextStatusText() }}
+                      </span>
+                      <small v-if="networkWatchAutoContextTopText()">{{ networkWatchAutoContextTopText() }}</small>
+                    </div>
+                    <p v-if="!networkWatchCaseSuggestions.length" class="field-hint">
+                      最近 {{ networkWatchCaseSuggestionEventCount }} 条流量暂无候选。
+                    </p>
+                    <button
+                      v-for="suggestion in networkWatchCaseSuggestions.slice(0, 3)"
+                      :key="suggestion.id"
+                      type="button"
+                      class="monitor-suggestion"
+                      @click="applyNetworkWatchCaseSuggestion(suggestion)"
+                    >
+                      <strong>{{ suggestion.caseId }} {{ suggestion.caseTitle }}</strong>
+                      <span>{{ suggestion.confidence }} · {{ suggestion.score }} · {{ networkWatchSuggestionReasonText(suggestion) || '流量相似' }}</span>
+                    </button>
+                  </div>
+                  <div class="monitor-test-picker">
+                    <div class="monitor-test-picker-head">
+                      <div>
+                        <strong>HTML 用例</strong>
+                        <span>{{ visibleMonitorReportOptions.length }} / {{ monitorReportOptions.length }}</span>
+                      </div>
+                      <input
+                        v-model="monitorCaseSearch"
+                        class="control input monitor-test-search"
+                        type="search"
+                        placeholder="搜索 HTML 文件 / 需求 / case"
+                      />
+                    </div>
+                    <p v-if="!monitorReportOptions.length" class="field-hint">暂无可监控 HTML 用例，请先刷新用例监测索引。</p>
+                    <p v-else-if="!visibleMonitorReportOptions.length" class="field-hint">没有匹配的 HTML 用例。</p>
+                    <div v-else class="monitor-test-list">
+                      <button
+                        v-for="report in visibleMonitorReportOptions"
+                        :key="report.fileName"
+                        type="button"
+                        class="monitor-test-row"
+                        :class="{ 'monitor-test-row--active': selectedMonitorReportName === report.fileName }"
+                        @click="selectMonitorReport(report.fileName)"
+                      >
+                        <span class="monitor-test-main">
+                          <strong>{{ report.fileName }}</strong>
+                          <small>{{ report.requirementTitle || '未识别需求' }}</small>
+                        </span>
+                        <span class="monitor-test-meta">
+                          <span>Case {{ report.cases?.length || 0 }}</span>
+                          <span>监测点 {{ report.watchPoints?.length || 0 }}</span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="monitor-selected-test">
+                    <template v-if="selectedMonitorReport">
+                      <div class="monitor-selected-test-head">
+                        <span>已选 HTML</span>
+                        <strong>{{ selectedMonitorReport.fileName }}</strong>
+                      </div>
+                      <a :href="monitorReportUrl(selectedMonitorReport.fileName)" target="_blank" rel="noreferrer" class="btn ghost sm">打开 HTML 勾选 case</a>
+                      <template v-if="selectedMonitorCase && selectedMonitorCase.fileName === selectedMonitorReport.fileName">
+                        <p>{{ selectedMonitorCase.id }} {{ selectedMonitorCase.title }}</p>
+                        <div class="monitor-selected-test-meta">
+                          <span>{{ selectedMonitorCase.priority || '优先级未标注' }}</span>
+                          <span>{{ monitorCaseWatchPointSummary(selectedMonitorCase) }}</span>
+                          <span>{{ monitorCaseStepPreview(selectedMonitorCase) }}</span>
+                        </div>
+                      </template>
+                      <p v-else class="field-hint">请在这个 HTML 报告里勾选要监控的 case。</p>
+                    </template>
+                    <p v-else class="field-hint">请先在左侧选择一个 HTML 用例文件。</p>
+                  </div>
+                </div>
+                <div v-if="selectedMonitorCase" class="monitor-context-summary">
+                  <span>{{ selectedMonitorCase.requirementTitle || '未识别需求' }}</span>
+                  <span>{{ selectedMonitorCase.priority || '优先级未标注' }}</span>
+                  <span>步骤 {{ selectedMonitorCase.steps?.length || 0 }}</span>
+                  <span>SQL/库表点 {{ selectedMonitorCase.watchPoints.length }}</span>
+                  <span v-if="!currentNetworkWatchExecution">
+                    HTML 报告 {{ testcaseMonitorIndex?.reports.length || 0 }} 份 / HTML Case {{ allMonitorCaseOptions.length }} 条
+                  </span>
+                </div>
+              </section>
+              <div v-if="!currentNetworkWatchExecution" class="monitor-launch-row">
                 <input
                   v-model="networkWatchLaunchUrl"
                   class="control input"
@@ -4103,8 +6057,8 @@ async function copyKnowledgeIngestPreview() {
                   {{ networkWatchLaunching ? '启动中…' : '启动受监控 Chrome' }}
                 </button>
               </div>
-              <div class="monitor-grid">
-                <section class="monitor-card">
+              <div class="monitor-grid" :class="{ 'monitor-grid--active': Boolean(currentNetworkWatchExecution) }">
+                <section v-if="!currentNetworkWatchExecution" class="monitor-card">
                   <div class="monitor-card-head">
                     <h4>健康状态</h4>
                     <span class="badge" :class="{ 'badge--ok': networkWatchHealth?.ok }">
@@ -4114,9 +6068,97 @@ async function copyKnowledgeIngestPreview() {
                   <div class="monitor-item"><strong>更新时间：</strong>{{ formatReportTime(networkWatchHealth?.updatedAt || '') || '暂无' }}</div>
                   <div class="monitor-item"><strong>AI 草稿：</strong>{{ networkWatchHealth?.aiEnabled ? '已启用' : '未启用' }}</div>
                   <div class="monitor-item"><strong>飞书提单：</strong>{{ networkWatchHealth?.feishuEnabled ? '已启用' : '未启用' }}</div>
+                  <div class="monitor-item"><strong>自动识别：</strong>{{ networkWatchHealthAutoText() }}</div>
+                  <div class="monitor-item"><strong>测试用户池：</strong>{{ networkWatchHealthUserRangeText() }}</div>
+                  <div class="monitor-item"><strong>知识沉淀：</strong>{{ networkWatchHealthKnowledgeText() }}</div>
+                  <div class="monitor-item"><strong>Whistle：</strong>{{ networkWatchHealthWhistleText() }}</div>
+                  <div class="monitor-item"><strong>LPaas 日志：</strong>{{ networkWatchHealthLpaasText() }}</div>
                   <pre class="monitor-pre">{{ JSON.stringify(networkWatchHealth?.proxy ?? {}, null, 2) }}</pre>
                 </section>
-                <section class="monitor-card">
+                <section class="monitor-card monitor-card--result">
+                  <div class="monitor-card-head">
+                    <h4>执行用例监测结果</h4>
+                    <span class="badge">{{ networkWatchEvidence?.summary.findings || 0 }}</span>
+                  </div>
+                  <p v-if="!currentNetworkWatchExecution" class="field-hint">勾选 HTML 用例后会自动开始监测。</p>
+                  <template v-else>
+                    <div class="monitor-evidence-kpis">
+                      <span>流量 {{ networkWatchEvidence?.summary.events || 0 }}</span>
+                      <span>候选 {{ networkWatchEvidence?.summary.candidates || 0 }}</span>
+                      <span>发现 {{ networkWatchEvidence?.summary.findings || 0 }}</span>
+                    </div>
+                    <p class="field-hint">{{ networkWatchDatabaseDecisionText() }}</p>
+                    <p v-if="!networkWatchEvidence?.findings.length" class="field-hint">正在收集 {{ currentNetworkWatchExecution.caseId }} 的执行证据，当前没有发现异常。</p>
+                    <article v-for="finding in networkWatchEvidence?.findings.slice(0, 6) || []" :key="finding.id" class="monitor-entry">
+                      <div class="monitor-entry-title">{{ finding.title }}</div>
+                      <div class="monitor-entry-meta">
+                        <span>{{ finding.severity }}</span>
+                        <span>{{ finding.source }}</span>
+                        <span v-if="finding.stepTitle">S{{ finding.stepIndex }} {{ finding.stepTitle }}</span>
+                        <span>{{ formatReportTime(finding.updatedAt) }}</span>
+                      </div>
+                      <p class="monitor-entry-text">{{ finding.summary || '暂无摘要' }}</p>
+                    </article>
+                    <div class="monitor-investigation">
+                      <div class="monitor-investigation-head">
+                        <div>
+                          <strong>问题反馈与诊断</strong>
+                          <p>反馈当前用例的问题后，自动汇总抓包、监测发现和需要时的数据库核验，再检索代码分析。</p>
+                        </div>
+                        <button
+                          type="button"
+                          class="btn primary sm"
+                          :disabled="networkWatchFeedbackBusy || !networkWatchFeedback.trim()"
+                          @click="analyzeMonitorIssue"
+                        >
+                          {{ networkWatchFeedbackBusy ? '分析中…' : '分析问题' }}
+                        </button>
+                      </div>
+                      <textarea
+                        v-model="networkWatchFeedback"
+                        class="control textarea monitor-investigation-input"
+                        rows="3"
+                        placeholder="描述本次执行看到的问题，例如页面提示、操作结果与预期的差异。"
+                      />
+                      <div v-if="networkWatchFeedbackAnalysis" class="monitor-investigation-result">
+                        <div class="monitor-investigation-result-head">
+                          <strong>诊断结果</strong>
+                          <span>流量 {{ networkWatchFeedbackAnalysis.evidenceSummary.events || 0 }} · 发现 {{ networkWatchFeedbackAnalysis.evidenceSummary.findings || 0 }}</span>
+                        </div>
+                        <pre>{{ networkWatchFeedbackAnalysis.analysis }}</pre>
+                      </div>
+                    </div>
+                  </template>
+                </section>
+                <section class="monitor-card monitor-card--evidence">
+                  <div class="monitor-card-head">
+                    <h4>本用例流量证据</h4>
+                    <span class="badge">{{ networkWatchEvidence?.summary.events || 0 }}</span>
+                  </div>
+                  <p v-if="!networkWatchEvidence" class="field-hint">开始执行监测后自动汇总流量、候选事故和 DB 发现。</p>
+                  <template v-else>
+                    <div class="monitor-evidence-kpis">
+                      <span>事件 {{ networkWatchEvidence.summary.events }}</span>
+                      <span>候选 {{ networkWatchEvidence.summary.candidates }}</span>
+                      <span>发现 {{ networkWatchEvidence.summary.findings }}</span>
+                      <span>高危 {{ networkWatchEvidence.summary.highFindings }}</span>
+                    </div>
+                    <article v-for="event in networkWatchEvidence.events.slice(0, 4)" :key="event.id" class="monitor-entry">
+                      <div class="monitor-entry-title">
+                        {{ String(event.request.method || 'REQ') }} {{ String(event.request.path || '/') }}
+                      </div>
+                      <div class="monitor-entry-meta">
+                        <span>{{ event.source }}</span>
+                        <span>{{ String(event.response.status || event.response.errorType || 'ok') }}</span>
+                        <span v-if="event.context.stepTitle">S{{ String(event.context.stepIndex || '') }} {{ String(event.context.stepTitle) }}</span>
+                        <span v-if="event.context.stepAutoMatched">自动匹配 {{ String((event.context.stepAutoMatched as any).score || '') }}</span>
+                        <span v-if="event.context.noiseReason">已抑制：{{ String(event.context.noiseReason) }}</span>
+                        <span>{{ formatReportTime(event.timestamps.endedAt) }}</span>
+                      </div>
+                    </article>
+                  </template>
+                </section>
+                <section v-if="!currentNetworkWatchExecution" class="monitor-card">
                   <div class="monitor-card-head">
                     <h4>Candidates</h4>
                     <span class="badge">{{ networkWatchCandidates.length }}</span>
@@ -4125,13 +6167,15 @@ async function copyKnowledgeIngestPreview() {
                   <article v-for="candidate in networkWatchCandidates" :key="candidate.id" class="monitor-entry">
                     <div class="monitor-entry-title">{{ candidate.fingerprint }}</div>
                     <div class="monitor-entry-meta">
-                      <span>{{ candidate.severity }}</span>
-                      <span>{{ formatReportTime(candidate.lastSeenAt) }}</span>
+	                      <span>{{ candidate.severity }}</span>
+	                      <span>{{ formatReportTime(candidate.lastSeenAt) }}</span>
+	                      <span v-if="candidate.caseId">{{ candidate.caseId }}</span>
+	                      <span v-if="candidate.stepTitle">S{{ candidate.stepIndex }} {{ candidate.stepTitle }}</span>
                     </div>
                     <pre class="monitor-pre">{{ candidate.triggerRuleIds.join(', ') || '无规则标识' }}</pre>
                   </article>
                 </section>
-                <section class="monitor-card">
+                <section v-if="!currentNetworkWatchExecution" class="monitor-card">
                   <div class="monitor-card-head">
                     <h4>Drafts</h4>
                     <span class="badge">{{ networkWatchDrafts.length }}</span>
@@ -4165,7 +6209,7 @@ async function copyKnowledgeIngestPreview() {
                     </div>
                   </article>
                 </section>
-                <section class="monitor-card">
+                <section v-if="!currentNetworkWatchExecution" class="monitor-card">
                   <div class="monitor-card-head">
                     <h4>Submitted</h4>
                     <span class="badge">{{ networkWatchSubmitted.length }}</span>
@@ -4269,9 +6313,135 @@ async function copyKnowledgeIngestPreview() {
               <div class="utility-head">
                 <div>
                   <h3>小工具</h3>
-                  <p>时间戳转换、常用 ID 互查。城市映射收录 {{ CITY_ID_MAPPINGS.length }} 个城市，商户映射收录 {{ MERCHANT_ID_MAPPINGS.length }} 条记录。</p>
+                  <p>用户分群校验、时间戳转换、常用 ID 互查。城市映射收录 {{ CITY_ID_MAPPINGS.length }} 个城市，商户映射收录 {{ MERCHANT_ID_MAPPINGS.length }} 条记录。</p>
                 </div>
               </div>
+              <section class="user-group-tool-section">
+                <div class="user-group-tool-head">
+                  <div>
+                    <span class="user-group-tool-kicker">Audience Check</span>
+                    <h4>用户分群校验</h4>
+                    <p>同步校验 SIT 与 UAT 的实时分群结果。</p>
+                  </div>
+                  <div class="user-group-environment-badges" aria-label="校验环境">
+                    <span class="user-group-environment-badge user-group-environment-badge--sit">SIT</span>
+                    <span class="user-group-environment-link" aria-hidden="true" />
+                    <span class="user-group-environment-badge user-group-environment-badge--uat">UAT</span>
+                  </div>
+                </div>
+
+                <form class="user-group-query" @submit.prevent="runUserGroupValidation">
+                  <label class="field user-group-query-field">
+                    <span class="label">用户 ID</span>
+                    <input
+                      v-model="userGroupUserId"
+                      class="control user-group-query-input"
+                      type="text"
+                      inputmode="numeric"
+                      autocomplete="off"
+                      placeholder="例如：211136063"
+                      :disabled="userGroupLoading"
+                    />
+                  </label>
+                  <button class="user-group-submit" type="submit" :disabled="userGroupLoading">
+                    <span v-if="userGroupLoading" class="spinner" aria-hidden="true" />
+                    {{ userGroupLoading ? '校验中' : '开始校验' }}
+                  </button>
+                </form>
+
+                <p v-if="userGroupError" class="user-group-error" role="alert">{{ userGroupError }}</p>
+
+                <div v-if="userGroupLoading" class="user-group-loading" aria-live="polite">
+                  <div class="user-group-loading-copy">
+                    <strong>正在校验两套环境</strong>
+                    <span>读取分群目录并分批核对实时命中结果…</span>
+                  </div>
+                  <div class="user-group-loading-track"><span /></div>
+                </div>
+
+                <template v-else-if="userGroupResult">
+                  <div class="user-group-summary">
+                    <div class="user-group-summary-identity">
+                      <span>本次用户</span>
+                      <strong>{{ userGroupResult.userId }}</strong>
+                      <small>{{ formatUserGroupCheckedAt(userGroupResult.checkedAt) }} · {{ userGroupResult.elapsedMs }} ms</small>
+                    </div>
+                    <div v-if="userGroupComparison" class="user-group-comparison" aria-label="环境差异汇总">
+                      <div>
+                        <span>共同命中</span>
+                        <strong>{{ userGroupComparison.common }}</strong>
+                      </div>
+                      <div>
+                        <span>仅 SIT</span>
+                        <strong>{{ userGroupComparison.sitOnly }}</strong>
+                      </div>
+                      <div>
+                        <span>仅 UAT</span>
+                        <strong>{{ userGroupComparison.uatOnly }}</strong>
+                      </div>
+                    </div>
+                    <label class="user-group-result-filter">
+                      <span>筛选结果</span>
+                      <input v-model="userGroupResultSearch" type="search" placeholder="分群 ID 或名称" />
+                    </label>
+                  </div>
+
+                  <div class="user-group-environment-grid">
+                    <section
+                      v-for="environment in userGroupResult.environments"
+                      :key="environment.environment"
+                      class="user-group-environment-result"
+                      :class="`user-group-environment-result--${environment.environment}`"
+                    >
+                      <header class="user-group-environment-head">
+                        <div>
+                          <span>{{ userGroupEnvironmentLabel(environment.environment) }}</span>
+                          <strong>{{ environment.matchedCount }} 个命中分群</strong>
+                        </div>
+                        <div class="user-group-environment-meta">
+                          <span>{{ environment.checkedCount }}/{{ environment.catalogCount }} 已校验</span>
+                          <span>{{ environment.elapsedMs }} ms</span>
+                        </div>
+                      </header>
+
+                      <p v-if="environment.status === 'error'" class="user-group-environment-error">
+                        {{ environment.error || '当前环境校验失败' }}
+                      </p>
+                      <p v-else-if="environment.failedCount" class="user-group-environment-warning">
+                        {{ environment.failedCount }} 个失效分群无法校验，其余结果不受影响。
+                      </p>
+
+                      <div v-if="environment.status !== 'error'" class="user-group-match-list">
+                        <article
+                          v-for="group in filteredUserGroupMatches(environment)"
+                          :key="`${environment.environment}-${group.id}`"
+                          class="user-group-match-row"
+                        >
+                          <span class="user-group-match-id">#{{ group.id }}</span>
+                          <div class="user-group-match-copy">
+                            <strong>{{ group.name }}</strong>
+                            <p v-if="group.description">{{ group.description }}</p>
+                          </div>
+                          <span class="user-group-match-type" :class="{ 'user-group-match-type--realtime': group.realtimeFlag === 1 }">
+                            {{ group.realtimeFlag === 1 ? '实时' : '离线' }}
+                          </span>
+                        </article>
+                        <div v-if="!filteredUserGroupMatches(environment).length" class="user-group-match-empty">
+                          {{ environment.matchedCount ? '没有符合当前筛选的分群' : '该用户未命中任何可用分群' }}
+                        </div>
+                      </div>
+                    </section>
+                  </div>
+                </template>
+
+                <div v-else class="user-group-empty">
+                  <span class="user-group-empty-mark">ID</span>
+                  <div>
+                    <strong>等待校验</strong>
+                    <p>SIT 与 UAT 结果会并排显示。</p>
+                  </div>
+                </div>
+              </section>
               <section class="timestamp-tool-section" @mouseup="copySelectedTimestampSelection" @keyup="copySelectedTimestampSelection">
                 <div class="lookup-tool-section-head timestamp-tool-head">
                   <div>
@@ -4624,39 +6794,90 @@ async function copyKnowledgeIngestPreview() {
               <div class="testcase-report-head defect-submit-head">
                 <div>
                   <span class="defect-submit-eyebrow">Feishu Project</span>
-                  <h3>飞书缺陷提交</h3>
-                  <p>复用测试报告里的缺陷提交链路；你只补充现象和真实操作用户信息。</p>
+                  <h3>{{ defectWorkspaceMode === 'submit' ? '飞书缺陷提交' : '缺陷线索查询' }}</h3>
+                  <p>{{ defectWorkspaceMode === 'submit' ? '复用前次用例执行的缺陷映射；只在缺字段时提示补充。' : '默认只查询历史缺陷、风险模式和证据缺口，不创建飞书缺陷。' }}</p>
                 </div>
-                <span class="defect-submit-pill">test-lefit</span>
+                <div class="knowledge-mode-toggle defect-mode-toggle" role="tablist" aria-label="缺陷模式动作">
+                  <button
+                    type="button"
+                    :class="{ active: defectWorkspaceMode === 'query' }"
+                    :aria-selected="defectWorkspaceMode === 'query'"
+                    @click="defectWorkspaceMode = 'query'"
+                  >
+                    查缺陷
+                  </button>
+                  <button
+                    type="button"
+                    :class="{ active: defectWorkspaceMode === 'submit' }"
+                    :aria-selected="defectWorkspaceMode === 'submit'"
+                    @click="defectWorkspaceMode = 'submit'"
+                  >
+                    提交缺陷
+                  </button>
+                </div>
               </div>
+              <div class="form-context-fields branch-context-fields branch-context-fields--defect" :class="{ 'form-context-fields--muted': !bindAppContext }">
+                <BranchMemoryInput
+                  v-model="backendBranch"
+                  label="后端分支名 / 应用名"
+                  placeholder="feature/backend-branch 或 lefit-cms，可留空"
+                  :options="backendBranchRequirementOptions"
+                  @commit="rememberCurrentBranchContext()"
+                  @select="selectBranchMemoryOption('backend', $event)"
+                />
+
+                <BranchMemoryInput
+                  v-model="frontendBranch"
+                  label="前端分支名 / 应用名"
+                  placeholder="feature/frontend-branch、origin/feature/... 或 leoao-mobile，可留空"
+                  :options="frontendBranchRequirementOptions"
+                  @commit="rememberCurrentBranchContext()"
+                  @select="selectBranchMemoryOption('frontend', $event)"
+                />
+              </div>
+              <div class="defect-requirement-match-line" :class="{ 'defect-requirement-match-line--warn': branchRequirementError || (branchScanReady && !branchRequirementLoading && !branchMatchedRequirement) }">
+                <span class="defect-requirement-match-label">关联需求/线索</span>
+                <strong :title="defectRequirementMatchText">{{ defectRequirementMatchText }}</strong>
+                <button
+                  type="button"
+                  class="btn ghost sm defect-requirement-save"
+                  :disabled="branchRequirementSaveDisabled"
+                  @click="saveCurrentBranchRequirementMapping"
+                >
+                  {{ branchRequirementMappingSaving ? '保存中' : '保存映射' }}
+                </button>
+              </div>
+              <p v-if="branchRequirementMappingsLoading" class="field-hint">正在加载历史需求分支映射…</p>
+              <p v-else-if="branchRequirementMappingsError" class="field-hint warn">{{ branchRequirementMappingsError }}</p>
+              <p v-else-if="branchRequirementMappingNotice" class="field-hint">{{ branchRequirementMappingNotice }}</p>
               <div class="defect-guide-grid" aria-label="飞书缺陷提交流程">
                 <article class="defect-guide-card defect-guide-card--flow">
-                  <span class="defect-guide-kicker">提交流程</span>
+                  <span class="defect-guide-kicker">{{ defectWorkspaceMode === 'submit' ? '提交流程' : '查询流程' }}</span>
                   <ol class="defect-step-list">
                     <li>
                       <span class="defect-step-index">1</span>
-                      <p>描述缺陷现象，补充真实操作账号、环境、时间、traceId 或截图。</p>
+                      <p>{{ defectWorkspaceMode === 'submit' ? '描述缺陷现象，补充真实操作账号、环境、时间、traceId 或截图。' : '输入缺陷关键词、现象、模块、需求名、traceId 或历史问题描述。' }}</p>
                     </li>
                     <li>
                       <span class="defect-step-index">2</span>
-                      <p>系统复用报告页逻辑，自动整理标题、描述、证据、复现步骤和定级。</p>
+                      <p>{{ defectWorkspaceMode === 'submit' ? '系统复用报告页逻辑，自动整理标题、描述、证据、复现步骤和定级。' : '系统只整理可能相关的历史缺陷、风险模式、检索关键词和证据缺口。' }}</p>
                     </li>
                     <li>
                       <span class="defect-step-index">3</span>
-                      <p>自动匹配关联需求、负责人；缺口很少时才提示补字段。</p>
+                      <p>{{ defectWorkspaceMode === 'submit' ? '携带匹配需求和分支上下文；关联需求、经办人仍缺失时提示补字段。' : '需要创建缺陷时，再切到“提交缺陷”并确认经办人、关联需求和证据。' }}</p>
                     </li>
                   </ol>
                 </article>
                 <article class="defect-guide-card defect-guide-card--note">
-                  <span class="defect-guide-kicker">你只需提供</span>
+                  <span class="defect-guide-kicker">{{ defectWorkspaceMode === 'submit' ? '你只需提供' : '查询建议提供' }}</span>
                   <div class="defect-note-body">
                     <div class="defect-chip-row">
-                      <span>现象描述</span>
-                      <span>操作用户</span>
+                      <span>{{ defectWorkspaceMode === 'submit' ? '现象描述' : '缺陷关键词' }}</span>
+                      <span>{{ defectWorkspaceMode === 'submit' ? '操作用户' : '模块/需求' }}</span>
                       <span>环境/时间</span>
                       <span>截图/traceId</span>
                     </div>
-                    <p>定级、负责人、关联需求、证据摘要、复现步骤和修复建议会按测试报告同一套逻辑自动补齐。</p>
+                    <p>{{ defectWorkspaceMode === 'submit' ? '定级、负责人、关联需求、证据摘要、复现步骤和修复建议会按测试报告同一套逻辑自动补齐。' : '查询模式不会提交飞书缺陷，只给出相似问题、风险边界和下一步排查建议。' }}</p>
                   </div>
                 </article>
               </div>
@@ -4795,92 +7016,84 @@ async function copyKnowledgeIngestPreview() {
               </section>
               </template>
             </div>
-            <div v-if="testCaseTab === 'doc'" class="testcase-report-panel feishu-doc-panel">
-              <div class="testcase-report-head feishu-doc-head">
-                <div>
-                  <span class="feishu-doc-eyebrow">Feishu Docs</span>
-                  <h3>生成飞书文档</h3>
-                  <p>表格整理，快速生成。</p>
-                </div>
-                <span class="feishu-doc-pill">表格优先</span>
-              </div>
-              <div class="feishu-doc-chip-row feishu-doc-chip-row--compact" aria-label="支持素材">
-                <span>数字</span>
-                <span>图片</span>
-                <span>文字</span>
-                <span>ID</span>
-                <span>已有链接可追加</span>
-              </div>
-              <section class="feishu-doc-links" aria-label="已生成飞书文档链接">
-                <div class="feishu-doc-links-head">
-                  <div>
-                    <span class="feishu-doc-kicker">链接</span>
-                  </div>
-                </div>
-                <p v-if="!feishuDocLinks.length" class="field-hint feishu-doc-link-empty">
-                  暂无已生成文档链接。
-                </p>
-                <div v-else class="feishu-doc-link-list">
-                  <article
-                    v-for="doc in feishuDocLinks"
-                    :key="doc.id"
-                    class="feishu-doc-link-item"
-                    :class="{ 'feishu-doc-link-item--selected': isSelectedFeishuDoc(doc) }"
-                  >
-                    <button
-                      type="button"
-                      class="feishu-doc-link-select"
-                      :class="{ 'feishu-doc-link-select--checked': isSelectedFeishuDoc(doc) }"
-                      :aria-pressed="isSelectedFeishuDoc(doc)"
-                      :title="isSelectedFeishuDoc(doc) ? '当前追加到此文档' : '选择为追加目标'"
-                      @click="selectFeishuDocLink(doc)"
-                    >
-                      <span aria-hidden="true" />
-                    </button>
-                    <div class="feishu-doc-link-main">
-                      <input
-                        v-if="editingFeishuDocLinkId === doc.id"
-                        v-model="editingFeishuDocLinkName"
-                        class="control feishu-doc-link-edit"
-                        type="text"
-                        autofocus
-                        @keyup.enter="finishRenameFeishuDocLink(doc.id)"
-                        @keyup.esc="cancelRenameFeishuDocLink"
-                        @blur="finishRenameFeishuDocLink(doc.id)"
-                      />
-                      <a v-else :href="doc.url" target="_blank" rel="noreferrer" :title="doc.url" class="feishu-doc-link-title">
-                        {{ doc.displayName || doc.title || '打开飞书文档' }}
-                      </a>
-                      <span class="feishu-doc-link-time">
-                        {{ isSelectedFeishuDoc(doc) ? '当前追加' : formatReportTime(doc.updatedAt || doc.createdAt) }}
-                      </span>
-                    </div>
-                    <div class="feishu-doc-link-actions">
-                      <button
-                        type="button"
-                        class="feishu-doc-link-action"
-                        @click="editingFeishuDocLinkId === doc.id ? finishRenameFeishuDocLink(doc.id) : startRenameFeishuDocLink(doc)"
-                      >
-                        {{ editingFeishuDocLinkId === doc.id ? '保存' : '改名' }}
-                      </button>
-                      <button type="button" class="feishu-doc-link-remove" title="移除链接记录" @click="removeFeishuDocLink(doc.id)">
-                        删除
-                      </button>
-                    </div>
-                  </article>
-                </div>
-              </section>
-            </div>
             <div v-if="testCaseTab === 'execute'" class="testcase-report-panel testcase-case-panel">
               <div class="testcase-report-head">
                 <div>
-                  <h3>测试用例 Markdown</h3>
-                  <p>执行区会读取桌面测试用例目录中的 Markdown 文件。先选中一份用例，再继续生成执行分析与 HTML 报告。</p>
+                  <h3>服务端测试准入</h3>
+                  <p>选择本地完整用例或上传用例文件，统一执行标准化、数据准备、接口验证、证据收集和报告门禁。</p>
                 </div>
                 <button type="button" class="btn ghost sm" :disabled="testcaseCaseFilesLoading" @click="loadTestcaseCaseFiles">
                   {{ testcaseCaseFilesLoading ? '刷新中…' : '刷新' }}
                 </button>
               </div>
+              <section class="service-test-config" aria-label="服务端测试配置">
+                <div class="service-test-config-row">
+                  <div class="service-test-control">
+                    <span>执行引擎</span>
+                    <div class="service-test-segmented">
+                      <button type="button" :class="{ active: serviceTestEngine === 'service-agent' }" @click="serviceTestEngine = 'service-agent'">服务端准入（全量）</button>
+                      <button type="button" :class="{ active: serviceTestEngine === 'legacy' }" @click="serviceTestEngine = 'legacy'">旧版静态分析</button>
+                    </div>
+                  </div>
+                  <div v-if="serviceTestEngine === 'service-agent'" class="service-test-control service-test-scope">
+                    <span>执行范围</span>
+                    <strong>全部服务端用例</strong>
+                    <small>冒烟/P0 子集形成提测门禁，全量结果形成上线结论</small>
+                  </div>
+                  <label class="service-test-control service-test-select">
+                    <span>环境</span>
+                    <select v-model="serviceTestEnvironment" class="control">
+                      <option value="sit">SIT</option>
+                      <option value="uat">UAT</option>
+                      <option value="prod">PROD</option>
+                    </select>
+                  </label>
+                </div>
+              </section>
+              <section v-if="serviceTestEngine === 'service-agent'" class="service-test-readiness" aria-label="服务端测试依赖检查">
+                <div class="service-test-readiness-head">
+                  <div>
+                    <strong>环境就绪检查</strong>
+                    <span v-if="serviceTestPreflight">核心能力 {{ serviceTestPreflight.ready ? '已就绪' : '未就绪' }}</span>
+                  </div>
+                  <button type="button" class="btn ghost sm" :disabled="serviceTestPreflightLoading" @click="loadServiceTestPreflight(true)">
+                    {{ serviceTestPreflightLoading ? '检查中…' : '重新检查' }}
+                  </button>
+                </div>
+                <p v-if="serviceTestPreflightError" class="field-hint warn">{{ serviceTestPreflightError }}</p>
+                <p v-else-if="serviceTestPreflightLoading && !serviceTestPreflight" class="field-hint">正在检查 Skills、Python、Codex、数据库和外部能力…</p>
+                <ul v-else-if="serviceTestPreflight" class="service-test-check-list">
+                  <li v-for="item in serviceTestPreflight.checks" :key="item.key" :class="{ ready: item.ready, required: item.required }">
+                    <span class="service-test-check-dot" aria-hidden="true" />
+                    <strong>{{ item.label }}</strong>
+                    <small>{{ item.detail }}</small>
+                  </li>
+                </ul>
+              </section>
+              <section
+                v-if="testcaseExecuteTask && ['awaiting_confirmation', 'blocked'].includes(testcaseExecuteTask.status)"
+                class="service-test-pending"
+                aria-label="服务端测试等待确认"
+              >
+                <div>
+                  <span class="service-test-pending-label">{{ testcaseExecuteTask.status === 'blocked' ? '执行阻塞' : '等待确认' }}</span>
+                  <h4>{{ testcaseExecuteTask.pendingAction?.title || testcaseExecuteTask.message }}</h4>
+                  <p>{{ testcaseExecuteTask.pendingAction?.summary || testcaseExecuteTask.agentMessage }}</p>
+                  <code v-if="testcaseExecuteTask.pendingAction?.proposedCommand">{{ testcaseExecuteTask.pendingAction.proposedCommand }}</code>
+                </div>
+                <textarea v-model="serviceTestResumeNote" class="control textarea" rows="2" placeholder="确认外部操作时填写范围与原因；只读续跑可留空" />
+                <div class="service-test-pending-actions">
+                  <button type="button" class="btn ghost sm" :disabled="serviceTestResumeBusy" @click="resumeServiceTest('continue_readonly')">继续只读</button>
+                  <button
+                    v-if="testcaseExecuteTask.pendingAction?.requiresConfirmation !== false"
+                    type="button"
+                    class="btn primary sm"
+                    :disabled="serviceTestResumeBusy || !serviceTestResumeNote.trim()"
+                    @click="resumeServiceTest('confirm')"
+                  >确认当前操作</button>
+                  <button type="button" class="btn danger sm" :disabled="serviceTestResumeBusy" @click="resumeServiceTest('cancel')">取消任务</button>
+                </div>
+              </section>
               <div class="testcase-report-overview testcase-report-overview--cases">
                 <article class="testcase-overview-card">
                   <span class="testcase-overview-label">当前选中</span>
@@ -4888,7 +7101,7 @@ async function copyKnowledgeIngestPreview() {
                     {{ selectedTestcaseCaseName || '未选择' }}
                   </strong>
                   <span class="testcase-overview-sub">
-                    {{ selectedTestcaseCaseName ? '可继续执行分析' : '请先选一份 Markdown 用例' }}
+                    {{ selectedTestcaseCaseName ? '可执行服务端准入' : '也可在下方直接上传用例文件' }}
                   </span>
                 </article>
                 <article class="testcase-overview-card">
@@ -4904,7 +7117,7 @@ async function copyKnowledgeIngestPreview() {
                   <div>
                     <span class="test-risk-eyebrow">发布前风险体检</span>
                     <h3>{{ testRiskLoading ? '正在校验用例覆盖…' : testRiskAssessment ? testRiskLevelText(testRiskAssessment.summary.level) : '历史缺陷覆盖未校验' }}</h3>
-                    <p>{{ testRiskAssessment?.summary.conclusion || testRiskError || '执行前会读取选中的 Markdown 用例，并把发布前风险结论写入 HTML 报告。' }}</p>
+                    <p>{{ testRiskAssessment?.summary.conclusion || testRiskError || '执行前会读取选中的完整测试用例，并把发布前风险结论写入 HTML 报告。' }}</p>
                   </div>
                   <button
                     type="button"
@@ -4935,31 +7148,27 @@ async function copyKnowledgeIngestPreview() {
                 </div>
               </section>
               <p v-if="testcaseCaseFilesError" class="alert testcase-report-error">{{ testcaseCaseFilesError }}</p>
-              <p v-else-if="testcaseCaseFilesLoading" class="field-hint">正在读取 Markdown 测试用例…</p>
-              <p v-else-if="!testcaseCaseFiles.length" class="field-hint">目录下暂无 Markdown 测试用例。</p>
+              <p v-else-if="testcaseCaseFilesLoading" class="field-hint">正在读取完整测试用例…</p>
+              <p v-else-if="!testcaseCaseFiles.length" class="field-hint">目录下暂无可执行的完整测试用例。</p>
               <template v-else>
                 <div class="form-context-fields branch-context-fields branch-context-fields--execute" :class="{ 'form-context-fields--muted': !bindAppContext }">
-                  <label class="field branch-input-field">
-                    <span class="label">后端分支名 / 应用名</span>
-                    <input
-                      v-model.trim="backendBranch"
-                      class="control"
-                      type="text"
-                      placeholder="feature/backend-branch 或 lefit-cms，可留空"
-                      autocomplete="off"
-                    />
-                  </label>
+                  <BranchMemoryInput
+                    v-model="backendBranch"
+                    label="后端分支名 / 应用名"
+                    placeholder="feature/backend-branch 或 lefit-cms，可留空"
+                    :options="backendBranchRequirementOptions"
+                    @commit="rememberCurrentBranchContext()"
+                    @select="selectBranchMemoryOption('backend', $event)"
+                  />
 
-                  <label class="field branch-input-field">
-                    <span class="label">前端分支名 / 应用名</span>
-                    <input
-                      v-model.trim="frontendBranch"
-                      class="control"
-                      type="text"
-                      placeholder="feature/frontend-branch、origin/feature/... 或 leoao-mobile，可留空"
-                      autocomplete="off"
-                    />
-                  </label>
+                  <BranchMemoryInput
+                    v-model="frontendBranch"
+                    label="前端分支名 / 应用名"
+                    placeholder="feature/frontend-branch、origin/feature/... 或 leoao-mobile，可留空"
+                    :options="frontendBranchRequirementOptions"
+                    @commit="rememberCurrentBranchContext()"
+                    @select="selectBranchMemoryOption('frontend', $event)"
+                  />
                 </div>
                 <section class="branch-match-card branch-match-card--execute">
                   <div class="branch-match-head branch-match-head--execute">
@@ -4991,13 +7200,15 @@ async function copyKnowledgeIngestPreview() {
                     <p class="branch-match-summary" :class="{ 'branch-match-summary--syncing': branchScanRefreshing }">
                       <span v-if="branchScanRefreshing" class="branch-sync-dot" aria-hidden="true" />
                       已匹配 {{ branchMatchedApps.length }} 个应用，将随本次执行分析带入。
-                      <span v-if="branchScanInfo" class="branch-match-status">{{ branchScanInfo }}</span>
                     </p>
                     <ul class="branch-match-list branch-match-list--execute">
                       <li v-for="item in branchMatchedAppsVisible" :key="item.app" class="branch-match-item branch-match-item--execute">
                         <span class="branch-match-app" :title="item.app">{{ item.app }}</span>
                         <span v-if="item.backendBranch" class="branch-tag branch-tag--backend">后端 {{ item.backendBranch }}</span>
                         <span v-if="item.frontendBranch" class="branch-tag branch-tag--frontend">前端 {{ item.frontendBranch }}</span>
+                        <span v-if="branchAppSourceText(item)" class="branch-tag branch-tag--source" :title="item.requirementTitle || item.source || ''">
+                          {{ branchAppSourceText(item) }}
+                        </span>
                       </li>
                     </ul>
                   </template>
@@ -5008,8 +7219,8 @@ async function copyKnowledgeIngestPreview() {
                 </section>
                 <div class="testcase-report-list-head">
                   <div>
-                    <h4>Markdown 用例列表</h4>
-                    <p>按修改时间倒序排列；点击卡片选中，选中态会用于后续执行分析。</p>
+                    <h4>测试用例列表</h4>
+                    <p>按修改时间倒序排列；已过滤脑图版，点击卡片选中后会同步读取同名 HTML 用例区。</p>
                   </div>
                 </div>
                 <div class="testcase-report-list">
@@ -5054,36 +7265,32 @@ async function copyKnowledgeIngestPreview() {
                 </div>
               </template>
             </div>
-            <template v-if="testCaseTab === 'generate'">
+            <template v-if="testCaseTab === 'generate' || testCaseTab === 'data'">
               <div class="form-context-fields branch-context-fields branch-context-fields--execute" :class="{ 'form-context-fields--muted': !bindAppContext }">
-                <label class="field branch-input-field">
-                  <span class="label">后端分支名 / 应用名</span>
-                  <input
-                    v-model.trim="backendBranch"
-                    class="control"
-                    type="text"
-                    placeholder="feature/backend-branch 或 lefit-cms，可留空"
-                    autocomplete="off"
-                  />
-                </label>
+                <BranchMemoryInput
+                  v-model="backendBranch"
+                  label="后端分支名 / 应用名"
+                  placeholder="feature/backend-branch 或 lefit-cms，可留空"
+                  :options="backendBranchRequirementOptions"
+                  @commit="rememberCurrentBranchContext()"
+                  @select="selectBranchMemoryOption('backend', $event)"
+                />
 
-                <label class="field branch-input-field">
-                  <span class="label">前端分支名 / 应用名</span>
-                  <input
-                    v-model.trim="frontendBranch"
-                    class="control"
-                    type="text"
-                    placeholder="feature/frontend-branch、origin/feature/... 或 leoao-mobile，可留空"
-                    autocomplete="off"
-                  />
-                </label>
+                <BranchMemoryInput
+                  v-model="frontendBranch"
+                  label="前端分支名 / 应用名"
+                  placeholder="feature/frontend-branch、origin/feature/... 或 leoao-mobile，可留空"
+                  :options="frontendBranchRequirementOptions"
+                  @commit="rememberCurrentBranchContext()"
+                  @select="selectBranchMemoryOption('frontend', $event)"
+                />
               </div>
               <section class="branch-match-card branch-match-card--execute">
                 <div class="branch-match-head branch-match-head--execute">
                   <div class="branch-match-copy branch-match-copy--execute">
                     <h3 class="branch-match-title">匹配应用</h3>
                     <p class="field-hint branch-match-desc branch-match-desc--execute">
-                      {{ contextModeText }}；可填分支名或应用名。填应用名时直接取该应用 master 分支，命中后本次测试用例生成会携带这些应用上下文。
+                      {{ contextModeText }}；可填分支名或应用名。填应用名时直接取该应用 master 分支，命中后本次{{ testCaseTab === 'data' ? '测试造数' : '测试用例生成' }}会携带这些应用上下文。
                     </p>
                   </div>
                   <button
@@ -5097,33 +7304,217 @@ async function copyKnowledgeIngestPreview() {
                   </button>
                 </div>
                 <p v-if="branchScanError" class="field-hint warn">{{ branchScanError }}</p>
-                <p v-else-if="!branchScanReady" class="field-hint">填写任意一个分支名或应用名后会自动匹配应用，并在生成时带入上下文。</p>
+                <p v-else-if="!branchScanReady" class="field-hint">填写任意一个分支名或应用名后会自动匹配应用，并在{{ testCaseTab === 'data' ? '造数规划' : '生成' }}时带入上下文。</p>
                 <p v-else-if="branchScanLoading && !branchMatchedApps.length" class="field-hint">正在快速检查本地分支引用…</p>
                 <p v-else-if="branchScanRefreshing && !branchMatchedApps.length" class="field-hint branch-match-status-line">
                   <span class="branch-sync-dot" aria-hidden="true" />
                   {{ branchScanInfo || '正在后台同步 origin…' }}
                 </p>
-                <p v-else-if="!branchMatchedApps.length" class="field-hint warn">暂未匹配到应用；本次测试用例生成将不会附带应用绑定结果。</p>
+                <p v-else-if="!branchMatchedApps.length" class="field-hint warn">暂未匹配到应用；本次{{ testCaseTab === 'data' ? '测试造数' : '测试用例生成' }}将不会附带应用绑定结果。</p>
                 <template v-else>
                   <p class="branch-match-summary" :class="{ 'branch-match-summary--syncing': branchScanRefreshing }">
                     <span v-if="branchScanRefreshing" class="branch-sync-dot" aria-hidden="true" />
-                    已匹配 {{ branchMatchedApps.length }} 个应用，将随本次测试用例生成带入。
-                    <span v-if="branchScanInfo" class="branch-match-status">{{ branchScanInfo }}</span>
+                    已匹配 {{ branchMatchedApps.length }} 个应用，将随本次{{ testCaseTab === 'data' ? '测试造数' : '测试用例生成' }}带入。
                   </p>
                   <ul class="branch-match-list branch-match-list--execute">
                     <li v-for="item in branchMatchedAppsVisible" :key="item.app" class="branch-match-item branch-match-item--execute">
                       <span class="branch-match-app" :title="item.app">{{ item.app }}</span>
                       <span v-if="item.backendBranch" class="branch-tag branch-tag--backend">后端 {{ item.backendBranch }}</span>
                       <span v-if="item.frontendBranch" class="branch-tag branch-tag--frontend">前端 {{ item.frontendBranch }}</span>
+                      <span v-if="branchAppSourceText(item)" class="branch-tag branch-tag--source" :title="item.requirementTitle || item.source || ''">
+                        {{ branchAppSourceText(item) }}
+                      </span>
                     </li>
                   </ul>
                 </template>
                 <p v-if="branchScanInfo && !branchMatchedApps.length" class="field-hint branch-match-status-line">{{ branchScanInfo }}</p>
                 <p v-if="branchMatchedApps.length > branchMatchedAppsVisible.length" class="field-hint branch-match-footnote">
-                  仅展示前 {{ branchMatchedAppsVisible.length }} 个，生成会携带全部 {{ branchMatchedApps.length }} 个应用。
+                  仅展示前 {{ branchMatchedAppsVisible.length }} 个，{{ testCaseTab === 'data' ? '造数规划' : '生成' }}会携带全部 {{ branchMatchedApps.length }} 个应用。
                 </p>
               </section>
             </template>
+            <section v-if="testCaseTab === 'data'" class="testcase-report-panel test-data-panel" aria-label="测试造数">
+              <div class="test-data-head">
+                <div>
+                  <span class="test-data-eyebrow">LE TEST DATA BUILDER</span>
+                  <h3>测试造数</h3>
+                </div>
+                <span class="test-data-status" :class="`test-data-status--${testDataTask?.status || 'idle'}`">
+                  {{ testDataTask ? testDataStageLabel(testDataTask.stage) : '等待目标' }}
+                </span>
+              </div>
+
+              <div class="test-data-toolbar">
+                <div class="service-test-control">
+                  <span>目标环境</span>
+                  <div class="service-test-segmented" role="group" aria-label="测试造数目标环境">
+                    <button
+                      v-for="environment in testDataEnvironmentOptions"
+                      :key="environment"
+                      type="button"
+                      :class="{ active: serviceTestEnvironment === environment }"
+                      :disabled="testDataRunning || testDataTask?.status === 'awaiting_confirmation'"
+                      @click="serviceTestEnvironment = environment"
+                    >
+                      {{ environment.toUpperCase() }}
+                    </button>
+                  </div>
+                </div>
+                <p class="test-data-policy">
+                  {{ serviceTestEnvironment === 'sit' ? '先 dry-run，确认后执行' : '只读规划，写入已禁用' }}
+                  <template v-if="testDataTask?.timings"> · {{ testDataTimingSummary(testDataTask) }}</template>
+                </p>
+              </div>
+
+              <div v-if="testDataRecipes.length" class="test-data-recipes" role="group" aria-label="快速造数配方">
+                <span>快速配方</span>
+                <button
+                  v-for="recipe in testDataRecipes"
+                  :key="recipe.id"
+                  type="button"
+                  :class="{ active: testDataTask?.planSummary.recipe?.id === recipe.id }"
+                  :title="recipe.description"
+                  :disabled="testDataRunning || testDataTask?.status === 'awaiting_confirmation'"
+                  @click="selectTestDataRecipe(recipe)"
+                >
+                  {{ recipe.name }}
+                </button>
+              </div>
+
+              <dl class="test-data-context-grid">
+                <div>
+                  <dt>飞书 US</dt>
+                  <dd>{{ testDataTask?.contextSnapshot.storyId || branchMatchedRequirement?.storyId || '未关联' }}</dd>
+                </div>
+                <div>
+                  <dt>生命周期</dt>
+                  <dd>{{ testDataTask?.lifecycleId || testLifecycleStatus?.context?.lifecycleId || '待创建' }}</dd>
+                </div>
+                <div>
+                  <dt>分支应用</dt>
+                  <dd>{{ testDataTask?.contextSnapshot.repositoryCount ?? branchMatchedApps.length }} 个</dd>
+                </div>
+                <div>
+                  <dt>用例 / 数据配方</dt>
+                  <dd>{{ testDataTask?.contextSnapshot.caseCount ?? testLifecycleStatus?.summary?.caseCount ?? 0 }} / {{ testDataTask?.contextSnapshot.dataRecipeCount ?? 0 }}</dd>
+                </div>
+                <div>
+                  <dt>历史对话</dt>
+                  <dd>{{ testDataTask?.contextSnapshot.previousConversationCount ?? chatMessages.length }} 条</dd>
+                </div>
+                <div>
+                  <dt>稳定测试数据</dt>
+                  <dd>{{ testDataTask?.contextSnapshot.stableTestData || testCollaborationContext.stableTestData || '未补充' }}</dd>
+                </div>
+              </dl>
+
+              <section class="test-data-section">
+                <div class="test-data-section-head">
+                  <div>
+                    <strong>本地知识库证据</strong>
+                    <span v-if="testDataTask">{{ testDataTask.knowledge.sourceCount || 0 }} 个来源文件 · RAG {{ testDataTask.knowledge.ragHitCount || 0 }} 条 · {{ formatElapsedDuration(testDataTask.knowledge.retrievalElapsedMs || 0) }}</span>
+                    <span v-else>任务启动后自动聚合</span>
+                  </div>
+                </div>
+                <div v-if="testDataTask?.knowledge.sources?.length" class="test-data-source-list">
+                  <div v-for="source in testDataTask.knowledge.sources" :key="source.source" class="test-data-source-row">
+                    <i :class="`test-data-source-dot--${source.status}`" aria-hidden="true" />
+                    <span>{{ source.source }}</span>
+                    <code>{{ source.status }}</code>
+                    <small>{{ formatKbScore(source.confidence) }}</small>
+                  </div>
+                </div>
+                <p v-else class="field-hint">只检索 Desktop/obsidian/知识库，不调用公司脑，不扫描代码仓库。</p>
+                <p v-if="testDataTask?.knowledge.root" class="field-hint"><code>{{ testDataTask.knowledge.root }}</code></p>
+              </section>
+
+              <section v-if="testDataTask" class="test-data-section">
+                <div class="test-data-section-head">
+                  <div>
+                    <strong>计划与产物</strong>
+                    <span>{{ testDataTask.planSummary.nodeCount || 0 }} 个节点 · {{ testDataTask.planSummary.entryPointKinds?.join(' / ') || '入口待识别' }}</span>
+                  </div>
+                  <span>
+                    {{ testDataTask.planSummary.recipe
+                      ? `${testDataTask.planSummary.recipe.name} v${testDataTask.planSummary.recipe.version}`
+                      : testDataTask.planSummary.plannerMode === 'local-knowledge-recipe'
+                        ? '本地配方'
+                        : testDataTask.planSummary.rollbackAvailable ? '可回滚' : '已记录清理限制' }}
+                  </span>
+                </div>
+                <div class="test-data-artifact-list">
+                  <div v-for="(artifact, key) in testDataTask.artifacts" :key="key" :class="{ ready: artifact.ready }">
+                    <i aria-hidden="true" />
+                    <span>{{ testDataArtifactLabel(String(key)) }}</span>
+                    <code :title="artifact.path">{{ artifact.ready ? '已生成' : '等待中' }}</code>
+                  </div>
+                </div>
+              </section>
+
+              <section v-if="testDataTask?.planSummary.previewNodes?.length" class="test-data-section test-data-preview" aria-label="发送前确认内容">
+                <div class="test-data-section-head">
+                  <div>
+                    <strong>发送前确认</strong>
+                    <span>{{ testDataTask.planSummary.recipe?.fastPath ? '固定配方' : '规划结果' }}</span>
+                  </div>
+                </div>
+                <div class="test-data-preview-list">
+                  <div v-for="node in testDataTask.planSummary.previewNodes" :key="node.id" class="test-data-preview-row">
+                    <div class="test-data-preview-meta">
+                      <strong>{{ node.name || node.id }}</strong>
+                      <span>{{ node.kind.toUpperCase() }}</span>
+                      <code v-if="node.topic">{{ node.topic }}</code>
+                      <code v-if="node.tag">{{ node.tag }}</code>
+                    </div>
+                    <code v-if="node.url" class="test-data-preview-url">{{ node.url }}</code>
+                    <pre>{{ testDataPreviewBody(node.body) }}</pre>
+                    <p v-if="node.cleanupLimitations.length" class="field-hint warn">{{ node.cleanupLimitations.join('；') }}</p>
+                  </div>
+                </div>
+                <p v-if="testDataTask.planSummary.recipe?.verificationSteps?.length" class="field-hint">
+                  核验：{{ testDataTask.planSummary.recipe.verificationSteps.join('；') }}
+                </p>
+              </section>
+
+              <section v-if="testDataTask?.execution?.nodes?.length" class="test-data-section">
+                <div class="test-data-section-head">
+                  <div>
+                    <strong>节点结果</strong>
+                    <span>{{ testDataTask.execution.status }} · 验证 {{ testDataTask.verification?.status || '-' }}</span>
+                  </div>
+                </div>
+                <div class="test-data-node-list">
+                  <div v-for="node in testDataTask.execution.nodes" :key="node.id">
+                    <span>{{ node.id }}</span>
+                    <code>{{ node.status }}</code>
+                    <small>{{ node.path || node.error || node.blocker?.nextAction || '-' }}</small>
+                  </div>
+                </div>
+              </section>
+
+              <section v-if="testDataTask?.status === 'awaiting_confirmation'" class="test-data-confirm">
+                <label>
+                  <input v-model="testDataExecuteConfirmed" type="checkbox" />
+                  <span>确认仅按当前 dry-run 计划在 SIT 执行</span>
+                </label>
+                <textarea
+                  v-model="testDataExecuteNote"
+                  class="control textarea"
+                  rows="2"
+                  placeholder="可补充本次确认范围"
+                />
+                <button
+                  type="button"
+                  class="btn primary"
+                  :disabled="!testDataExecuteConfirmed || !testDataTask.executeAllowed || testDataActionBusy"
+                  @click="executeCurrentTestData"
+                >
+                  <span v-if="testDataActionBusy" class="spinner" aria-hidden="true" />
+                  执行 SIT 造数
+                </button>
+              </section>
+              <p v-if="testDataTask?.error" class="field-hint warn">{{ testDataTask.error }}</p>
+            </section>
             <div v-if="testCaseTab === 'generate'" class="form-context-fields branch-context-fields generate-link-fields">
               <label class="field branch-input-field">
                 <span class="label">PRD 链接</span>
@@ -5177,7 +7568,11 @@ async function copyKnowledgeIngestPreview() {
                 </article>
               </div>
             </section>
-            <div v-if="testCaseTab !== 'upload' && testCaseTab !== 'tools'" class="dialog-composer">
+            <div
+              v-if="testCaseTab !== 'upload' && testCaseTab !== 'tools'"
+              class="dialog-composer"
+              :class="{ 'dialog-composer--generate': testCaseTab === 'generate' }"
+            >
               <div class="dialog-composer-body">
                 <textarea
                   v-model="question"
@@ -5208,17 +7603,17 @@ async function copyKnowledgeIngestPreview() {
                       <span>附件</span>
                     </button>
                     <span class="dialog-composer-hint">
-                      支持粘贴/拖放图片；PDF / HAR / Charles / pcap 最多 {{ ANALYZE_ATTACH_MAX_FILES }} 个，总计 {{ formatAttachSize(ANALYZE_ATTACH_MAX_TOTAL_BYTES) }}
+                      支持用例 .md/.json/.csv/.xlsx/.xmind、图片及抓包文件；最多 {{ ANALYZE_ATTACH_MAX_FILES }} 个，总计 {{ formatAttachSize(ANALYZE_ATTACH_MAX_TOTAL_BYTES) }}
                     </span>
                   </div>
                   <div class="dialog-composer-actions">
-                    <button
-                      v-if="!(testCaseTab === 'knowledge' && knowledgeWorkspaceMode === 'ingest')"
-                      type="button"
-                      class="btn ghost followup-btn"
-                      :disabled="testCaseTab === 'reports' || testCaseTab === 'monitor' || loading || chatLoading || !hasConversation"
-                      @click="sendFollowUp"
-                    >
+	                    <button
+	                      v-if="!(testCaseTab === 'knowledge' && knowledgeWorkspaceMode === 'ingest')"
+	                      type="button"
+	                      class="btn ghost followup-btn"
+	                      :disabled="testCaseTab === 'reports' || testCaseTab === 'monitor' || currentPrimaryBusy || !hasConversation"
+	                      @click="sendFollowUp"
+	                    >
                       <span v-if="chatLoading" class="spinner" aria-hidden="true" />
                       {{ chatLoading ? '追问中…' : '追问' }}
                     </button>
@@ -5266,15 +7661,15 @@ async function copyKnowledgeIngestPreview() {
                         </li>
                       </ul>
                     </div>
-                    <button
-                      type="button"
-                      class="btn primary send-main"
-                      :title="sendMainTitle"
-                      :aria-label="sendMainTitle"
-                      :disabled="loading || chatLoading || testcaseReportsLoading || testcaseCaseFilesLoading || agileUploadFilesLoading || agileUploadLoading || networkWatchLoading || networkWatchLaunching || knowledgeIngestLoading || knowledgeIngestWriting"
-                      @click="beginAnalyze"
-                    >
-                      <span v-if="loading || testcaseReportsLoading || testcaseCaseFilesLoading || agileUploadFilesLoading || agileUploadLoading || networkWatchLoading" class="spinner" aria-hidden="true" />
+	                    <button
+	                      type="button"
+	                      class="btn primary send-main"
+	                      :title="sendMainTitle"
+	                      :aria-label="sendMainTitle"
+	                      :disabled="currentPrimaryBusy"
+	                      @click="beginAnalyze"
+	                    >
+	                      <span v-if="currentPrimarySpinner" class="spinner" aria-hidden="true" />
                       <span v-else class="send-arrow" aria-hidden="true">
                         <svg viewBox="0 0 24 24" focusable="false">
                           <path d="M12 19V5" />
@@ -5292,7 +7687,7 @@ async function copyKnowledgeIngestPreview() {
             </template>
             </template>
 
-            <div v-if="testCaseTab === 'reports' || testCaseTab === 'monitor'" class="composer-toolbar actions actions-with-testcase composer-toolbar--legacy">
+            <div v-if="testCaseTab === 'reports'" class="composer-toolbar actions actions-with-testcase composer-toolbar--legacy">
               <div v-if="testCaseTab !== 'reports' && testCaseTab !== 'monitor' && testCaseTab !== 'upload'" class="model-picker provider-picker" :class="{ 'model-picker--open': providerOpen }">
                 <button type="button" class="model-trigger" @click="toggleProviderOpen" @blur="onProviderBlur">
                   <span class="model-icon" aria-hidden="true">⌘</span>
@@ -5339,23 +7734,23 @@ async function copyKnowledgeIngestPreview() {
               </div>
               <div class="actions-primary-group">
                 <button
-                  type="button"
-                  class="btn ghost followup-btn"
-                  :disabled="testCaseTab === 'reports' || testCaseTab === 'monitor' || testCaseTab === 'upload' || loading || chatLoading || !hasConversation"
+	                  type="button"
+	                  class="btn ghost followup-btn"
+	                  :disabled="testCaseTab === 'reports' || testCaseTab === 'monitor' || testCaseTab === 'upload' || currentPrimaryBusy || !hasConversation"
                   @click="sendFollowUp"
                 >
                   <span v-if="chatLoading" class="spinner" aria-hidden="true" />
                   {{ chatLoading ? '追问中…' : '发送追问' }}
                 </button>
-                <button
-                  type="button"
-                  class="btn primary send-main"
-                  :title="sendMainTitle"
-                  :aria-label="sendMainTitle"
-                  :disabled="loading || chatLoading || testcaseReportsLoading || testcaseCaseFilesLoading || agileUploadFilesLoading || agileUploadLoading || networkWatchLoading || networkWatchLaunching"
-                  @click="beginAnalyze"
-                >
-                  <span v-if="loading || testcaseReportsLoading || testcaseCaseFilesLoading || agileUploadFilesLoading || agileUploadLoading || networkWatchLoading" class="spinner" aria-hidden="true" />
+	                <button
+	                  type="button"
+	                  class="btn primary send-main"
+	                  :title="sendMainTitle"
+	                  :aria-label="sendMainTitle"
+	                  :disabled="currentPrimaryBusy"
+	                  @click="beginAnalyze"
+	                >
+	                  <span v-if="currentPrimarySpinner" class="spinner" aria-hidden="true" />
                   <span v-else class="send-arrow" aria-hidden="true">
                     <svg viewBox="0 0 24 24" focusable="false">
                       <path d="M12 19V5" />
@@ -5523,6 +7918,15 @@ h1 {
 
   .branch-context-fields {
     grid-template-columns: 1fr;
+  }
+
+  .defect-requirement-match-line {
+    grid-template-columns: 1fr;
+    align-items: start;
+  }
+
+  .defect-requirement-save {
+    justify-self: start;
   }
 
   .branch-match-copy {
@@ -5837,11 +8241,6 @@ h1 {
   color: #bfdbfe;
 }
 
-.branch-match-status {
-  color: #93c5fd;
-  font-weight: 600;
-}
-
 .branch-match-status-line {
   display: flex;
   align-items: center;
@@ -5953,6 +8352,12 @@ h1 {
   color: #e9d5ff;
   background: rgba(167, 139, 250, 0.14);
   border: 1px solid rgba(192, 132, 252, 0.3);
+}
+
+.branch-tag--source {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.22);
 }
 
 .work-question {
@@ -6212,6 +8617,10 @@ h1 {
   box-shadow: none;
 }
 
+.dialog-composer--generate {
+  margin-top: 18px;
+}
+
 .dialog-composer:focus-within {
   box-shadow: none;
 }
@@ -6386,6 +8795,84 @@ h1 {
   gap: 10px;
 }
 
+.test-lifecycle-strip {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 2px 9px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.test-lifecycle-strip--not-ready {
+  border-bottom-color: rgba(245, 158, 11, 0.4);
+}
+
+.test-lifecycle-meta,
+.test-lifecycle-stages,
+.test-lifecycle-stage {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.test-lifecycle-meta {
+  gap: 8px;
+  overflow: hidden;
+}
+
+.test-lifecycle-meta strong {
+  max-width: 240px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-lifecycle-meta span,
+.test-lifecycle-meta code {
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.test-lifecycle-meta code {
+  max-width: 160px;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-overflow: ellipsis;
+}
+
+.test-lifecycle-stages {
+  flex: 0 0 auto;
+  gap: 10px;
+}
+
+.test-lifecycle-stage {
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.test-lifecycle-stage i {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border: 1px solid rgba(148, 163, 184, 0.7);
+  border-radius: 50%;
+  background: transparent;
+}
+
+.test-lifecycle-stage--complete i { border-color: #22c55e; background: #22c55e; }
+.test-lifecycle-stage--running i { border-color: #38bdf8; background: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14); }
+.test-lifecycle-stage--blocked i { border-color: #f59e0b; background: #f59e0b; }
+.test-lifecycle-stage--skipped { opacity: 0.55; }
+
 .testcase-tabs {
   display: flex;
   flex-wrap: nowrap;
@@ -6451,6 +8938,12 @@ h1 {
   border-color: rgba(244, 114, 182, 0.4);
 }
 
+.testcase-tab--data {
+  color: #bef264;
+  background: rgba(101, 163, 13, 0.14);
+  border-color: rgba(163, 230, 53, 0.4);
+}
+
 .testcase-tab--recording {
   color: #c4b5fd;
   background: rgba(99, 102, 241, 0.15);
@@ -6473,12 +8966,6 @@ h1 {
   color: #86efac;
   background: rgba(34, 197, 94, 0.14);
   border-color: rgba(74, 222, 128, 0.45);
-}
-
-.testcase-tab--doc {
-  color: #99f6e4;
-  background: rgba(20, 184, 166, 0.14);
-  border-color: rgba(94, 234, 212, 0.42);
 }
 
 .testcase-tab--tools {
@@ -6530,6 +9017,13 @@ h1 {
   box-shadow: 0 0 0 1px rgba(244, 114, 182, 0.2);
 }
 
+.testcase-tab--active.testcase-tab--data {
+  color: #ecfccb;
+  background: rgba(101, 163, 13, 0.3);
+  border-color: rgba(190, 242, 100, 0.66);
+  box-shadow: 0 0 0 1px rgba(163, 230, 53, 0.2);
+}
+
 .testcase-tab--active.testcase-tab--recording {
   color: #eef2ff;
   background: rgba(99, 102, 241, 0.3);
@@ -6556,13 +9050,6 @@ h1 {
   background: rgba(34, 197, 94, 0.26);
   border-color: rgba(134, 239, 172, 0.62);
   box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.22);
-}
-
-.testcase-tab--active.testcase-tab--doc {
-  color: #f0fdfa;
-  background: rgba(20, 184, 166, 0.28);
-  border-color: rgba(153, 246, 228, 0.65);
-  box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.22);
 }
 
 .testcase-tab--active.testcase-tab--tools {
@@ -6630,6 +9117,567 @@ h1 {
     linear-gradient(180deg, rgba(15, 23, 42, 0.72), rgba(15, 23, 42, 0.54));
 }
 
+.test-data-panel {
+  min-height: 0;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border-color: rgba(163, 230, 53, 0.22);
+  background: rgba(10, 16, 25, 0.72);
+}
+
+.test-data-head,
+.test-data-toolbar,
+.test-data-section-head,
+.test-data-source-row,
+.test-data-artifact-list > div,
+.test-data-node-list > div {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.test-data-head,
+.test-data-section-head {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.test-data-eyebrow {
+  color: #a3e635;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.test-data-head h3 {
+  margin: 3px 0 0;
+  color: #f1f5f9;
+  font-size: 18px;
+  letter-spacing: 0;
+}
+
+.test-data-status {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 6px;
+  color: #a8b9cf;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.test-data-status--running {
+  border-color: rgba(56, 189, 248, 0.46);
+  color: #7dd3fc;
+}
+
+.test-data-status--awaiting_confirmation {
+  border-color: rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+}
+
+.test-data-status--complete {
+  border-color: rgba(74, 222, 128, 0.46);
+  color: #86efac;
+}
+
+.test-data-status--blocked,
+.test-data-status--error {
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fca5a5;
+}
+
+.test-data-toolbar {
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.test-data-policy {
+  margin: 0 0 5px;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.test-data-recipes {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.test-data-recipes > span {
+  margin-right: 3px;
+  color: #8fa2bb;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.test-data-recipes button {
+  min-height: 30px;
+  padding: 5px 11px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.54);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.test-data-recipes button:hover:not(:disabled),
+.test-data-recipes button.active {
+  border-color: rgba(163, 230, 53, 0.58);
+  color: #d9f99d;
+  background: rgba(77, 124, 15, 0.2);
+}
+
+.test-data-recipes button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.test-data-context-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 7px;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.test-data-context-grid > div {
+  min-width: 0;
+  padding: 9px 10px;
+  background: rgba(10, 16, 25, 0.94);
+}
+
+.test-data-context-grid dt {
+  margin: 0 0 4px;
+  color: #7f91a8;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.test-data-context-grid dd {
+  margin: 0;
+  overflow: hidden;
+  color: #dbe5f1;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.test-data-section {
+  display: grid;
+  gap: 8px;
+  padding-top: 11px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.test-data-section-head > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.test-data-section-head strong {
+  color: #e2e8f0;
+  font-size: 13px;
+}
+
+.test-data-section-head span {
+  color: #8fa2bb;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.test-data-source-list,
+.test-data-artifact-list,
+.test-data-node-list,
+.test-data-preview-list {
+  display: grid;
+  gap: 5px;
+}
+
+.test-data-preview-row {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.test-data-preview-row:last-child {
+  border-bottom: 0;
+}
+
+.test-data-preview-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.test-data-preview-meta strong {
+  color: #dbe5f1;
+  font-size: 12px;
+}
+
+.test-data-preview-meta span,
+.test-data-preview-meta code {
+  color: #a3e635;
+  font-size: 10px;
+}
+
+.test-data-preview-url {
+  color: #7dd3fc;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.test-data-preview-row pre {
+  max-height: 260px;
+  margin: 0;
+  overflow: auto;
+  padding: 9px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 6px;
+  color: #cbd5e1;
+  background: rgba(2, 6, 23, 0.5);
+  font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.test-data-source-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto 42px;
+  gap: 8px;
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.test-data-source-row i,
+.test-data-artifact-list i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.test-data-source-row i.test-data-source-dot--ok,
+.test-data-artifact-list > div.ready i {
+  background: #22c55e;
+}
+
+.test-data-source-row i.test-data-source-dot--unavailable,
+.test-data-source-row i.test-data-source-dot--stale {
+  background: #f59e0b;
+}
+
+.test-data-source-row code,
+.test-data-source-row small,
+.test-data-artifact-list code,
+.test-data-node-list code,
+.test-data-node-list small {
+  color: #8fa2bb;
+  font-size: 10px;
+}
+
+.test-data-source-row code,
+.test-data-artifact-list code,
+.test-data-node-list code {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.test-data-artifact-list {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.test-data-artifact-list > div {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  gap: 7px;
+  min-width: 0;
+  color: #a8b9cf;
+  font-size: 11px;
+}
+
+.test-data-node-list > div {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.8fr) 90px minmax(160px, 1.2fr);
+  gap: 10px;
+  align-items: start;
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.test-data-node-list span,
+.test-data-node-list small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.test-data-confirm {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(260px, 1.4fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding-top: 11px;
+  border-top: 1px solid rgba(251, 191, 36, 0.34);
+}
+
+.test-data-confirm label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.test-data-confirm input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: #65a30d;
+}
+
+.test-data-confirm .textarea {
+  min-height: 38px;
+  resize: vertical;
+}
+
+@media (max-width: 840px) {
+  .test-data-context-grid,
+  .test-data-artifact-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .test-data-confirm {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .test-data-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .test-data-context-grid,
+  .test-data-artifact-list,
+  .test-data-node-list > div {
+    grid-template-columns: 1fr;
+  }
+
+  .test-data-source-row {
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+  }
+
+  .test-data-source-row small {
+    display: none;
+  }
+}
+
+.service-test-config,
+.service-test-readiness,
+.service-test-pending {
+  padding: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.46);
+}
+
+.service-test-config-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.service-test-control {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.service-test-control > span {
+  color: #a8b9cf;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.service-test-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 7px;
+  background: rgba(2, 6, 23, 0.34);
+}
+
+.service-test-segmented button {
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #9fb0c6;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.service-test-segmented button.active {
+  background: #2563eb;
+  color: #fff;
+}
+
+.service-test-select {
+  width: 112px;
+}
+
+.service-test-scope {
+  flex: 1 1 320px;
+  align-self: stretch;
+  align-content: center;
+  padding: 0 8px;
+}
+
+.service-test-scope strong {
+  color: #e2e8f0;
+  font-size: 13px;
+}
+
+.service-test-scope small {
+  color: #8fa2bb;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.service-test-select .control {
+  min-height: 38px;
+}
+
+.service-test-readiness-head,
+.service-test-pending-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.service-test-readiness-head > div {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.service-test-readiness-head strong {
+  color: #e2e8f0;
+}
+
+.service-test-readiness-head span {
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.service-test-check-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 6px 14px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.service-test-check-list li {
+  display: grid;
+  grid-template-columns: 10px minmax(100px, auto) 1fr;
+  align-items: start;
+  gap: 7px;
+  min-width: 0;
+  color: #fca5a5;
+}
+
+.service-test-check-list li.ready {
+  color: #86efac;
+}
+
+.service-test-check-list strong {
+  font-size: 12px;
+}
+
+.service-test-check-list small {
+  min-width: 0;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+
+.service-test-check-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.service-test-pending {
+  display: grid;
+  gap: 10px;
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(120, 53, 15, 0.16);
+}
+
+.service-test-pending-label {
+  color: #fbbf24;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.service-test-pending h4 {
+  margin: 3px 0 4px;
+  color: #f8fafc;
+  font-size: 15px;
+}
+
+.service-test-pending p,
+.service-test-pending code {
+  margin: 0;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .service-test-config-row {
+    align-items: stretch;
+  }
+
+  .service-test-control,
+  .service-test-select,
+  .service-test-segmented {
+    width: 100%;
+  }
+
+  .service-test-segmented button {
+    flex: 1 1 0;
+  }
+
+  .service-test-check-list {
+    grid-template-columns: 1fr;
+  }
+}
+
 .defect-submit-panel {
   gap: 14px;
   min-height: 0;
@@ -6646,15 +9694,6 @@ h1 {
   background:
     radial-gradient(circle at top right, rgba(129, 140, 248, 0.16), transparent 34%),
     linear-gradient(180deg, rgba(15, 23, 42, 0.7), rgba(15, 23, 42, 0.52));
-}
-
-.feishu-doc-panel {
-  gap: 14px;
-  min-height: 0;
-  border-color: rgba(94, 234, 212, 0.2);
-  background:
-    radial-gradient(circle at top right, rgba(20, 184, 166, 0.14), transparent 34%),
-    linear-gradient(180deg, rgba(15, 23, 42, 0.68), rgba(15, 23, 42, 0.5));
 }
 
 .knowledge-workspace-panel,
@@ -6717,6 +9756,15 @@ h1 {
   color: #ecfdf5;
 }
 
+.defect-mode-toggle {
+  border-color: rgba(56, 189, 248, 0.24);
+}
+
+.defect-mode-toggle button.active {
+  background: rgba(14, 165, 233, 0.26);
+  color: #e0f2fe;
+}
+
 .monitor-panel {
   display: flex;
   flex-direction: column;
@@ -6735,6 +9783,24 @@ h1 {
   gap: 12px;
 }
 
+.monitor-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.monitor-service-state {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.monitor-service-state--ok {
+  color: #34d399;
+}
+
 .monitor-head h3,
 .monitor-card-head h4 {
   margin: 0 0 6px;
@@ -6751,6 +9817,391 @@ h1 {
   display: flex;
   gap: 10px;
   align-items: center;
+}
+
+.monitor-context-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-radius: 12px;
+  background: rgba(8, 47, 73, 0.22);
+}
+
+.monitor-context-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.65fr);
+  gap: 12px;
+  align-items: stretch;
+}
+
+.monitor-suggestion-panel {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.2);
+  border-radius: 10px;
+  background: rgba(69, 26, 3, 0.18);
+}
+
+.monitor-suggestion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.monitor-auto-context-state {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.16);
+  background: rgba(15, 23, 42, 0.36);
+  color: #fed7aa;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.monitor-auto-context-state span {
+  font-weight: 800;
+}
+
+.monitor-auto-context-state--ready {
+  color: #86efac;
+}
+
+.monitor-auto-context-state small {
+  color: #fcd34d;
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.monitor-suggestion {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.18);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.42);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monitor-suggestion:hover {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(120, 53, 15, 0.24);
+}
+
+.monitor-suggestion strong {
+  color: #fffbeb;
+  font-size: 12px;
+}
+
+.monitor-suggestion span {
+  color: #fcd34d;
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.monitor-user-input {
+  min-width: 180px;
+}
+
+.monitor-test-picker,
+.monitor-selected-test {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.34);
+}
+
+.monitor-test-picker {
+  grid-column: 1 / 2;
+}
+
+.monitor-selected-test {
+  grid-column: 2 / 3;
+  align-self: stretch;
+}
+
+.monitor-test-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.monitor-test-picker-head div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.monitor-test-picker-head strong,
+.monitor-selected-test-head span {
+  color: #bae6fd;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.monitor-test-picker-head span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.monitor-test-search {
+  max-width: 360px;
+  min-width: 220px;
+}
+
+.monitor-test-list {
+  display: grid;
+  gap: 8px;
+  max-height: 340px;
+  overflow: auto;
+  padding-right: 2px;
+  scrollbar-width: none;
+}
+
+.monitor-test-list::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.monitor-test-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, auto);
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  min-height: 72px;
+  padding: 10px 12px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.38);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monitor-test-row:hover {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(8, 47, 73, 0.28);
+}
+
+.monitor-test-row--active {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(8, 47, 73, 0.48);
+  box-shadow: 0 0 0 2px rgba(14, 165, 233, 0.16);
+}
+
+.monitor-test-main {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.monitor-test-main strong {
+  color: #f8fafc;
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.monitor-test-main small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.monitor-test-meta,
+.monitor-selected-test-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.monitor-test-meta {
+  justify-content: flex-end;
+}
+
+.monitor-test-meta span,
+.monitor-selected-test-meta span {
+  padding: 4px 7px;
+  border: 1px solid rgba(125, 211, 252, 0.18);
+  border-radius: 999px;
+  background: rgba(8, 47, 73, 0.24);
+  color: #bae6fd;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.monitor-selected-test-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.monitor-selected-test-head strong {
+  color: #f8fafc;
+  font-size: 12px;
+}
+
+.monitor-selected-test p {
+  margin: 0;
+  color: #e0f2fe;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.monitor-active-context {
+  display: grid;
+  grid-template-columns: minmax(280px, 1.25fr) minmax(180px, 0.55fr) minmax(260px, 0.9fr) auto;
+  gap: 14px;
+  align-items: center;
+}
+
+.monitor-active-case,
+.monitor-active-step {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.monitor-active-case strong {
+  color: #f8fafc;
+  font-size: 16px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.monitor-active-step strong {
+  color: #e0f2fe;
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.monitor-active-case-id,
+.monitor-active-step > span {
+  color: #7dd3fc;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.monitor-active-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-content: center;
+}
+
+.monitor-active-meta span,
+.monitor-context-summary span {
+  display: block;
+  color: #bae6fd;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.monitor-active-meta span {
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(8, 47, 73, 0.34);
+  border: 1px solid rgba(125, 211, 252, 0.14);
+}
+
+.monitor-context-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.monitor-context-summary span {
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(8, 47, 73, 0.24);
+}
+
+.monitor-evidence-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 8px;
+}
+
+.monitor-evidence-kpis span {
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(15, 23, 42, 0.42);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 800;
+  text-align: center;
+}
+
+@media (max-width: 860px) {
+  .monitor-context-form,
+  .monitor-active-context {
+    grid-template-columns: 1fr;
+  }
+
+  .monitor-test-picker,
+  .monitor-selected-test {
+    grid-column: 1 / -1;
+  }
+
+  .monitor-test-picker-head,
+  .monitor-launch-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .monitor-test-search {
+    max-width: none;
+    min-width: 0;
+  }
+
+  .monitor-test-row {
+    grid-template-columns: 1fr;
+  }
+
+  .monitor-test-meta {
+    justify-content: flex-start;
+  }
+
+  .monitor-evidence-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .monitor-investigation-head,
+  .monitor-investigation-result-head {
+    flex-direction: column;
+  }
+
+  .monitor-investigation-head .btn {
+    width: 100%;
+  }
 }
 
 .utility-panel {
@@ -6812,6 +10263,450 @@ h1 {
   color: #94a3b8;
   font-size: 12px;
   line-height: 1.55;
+}
+
+.user-group-tool-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  border-radius: 8px;
+  background: rgba(6, 31, 35, 0.64);
+  box-shadow: inset 4px 0 0 rgba(52, 211, 153, 0.72);
+}
+
+.user-group-tool-head,
+.user-group-query,
+.user-group-summary,
+.user-group-environment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.user-group-tool-head > div:first-child {
+  min-width: 0;
+}
+
+.user-group-tool-kicker {
+  display: block;
+  margin-bottom: 5px;
+  color: #6ee7b7;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.user-group-tool-head h4 {
+  margin: 0;
+  color: #f0fdf4;
+  font-size: 20px;
+  line-height: 1.3;
+}
+
+.user-group-tool-head p {
+  margin: 4px 0 0;
+  color: #a7f3d0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.user-group-environment-badges {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.user-group-environment-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 48px;
+  height: 30px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 900;
+}
+
+.user-group-environment-badge--sit {
+  border: 1px solid rgba(45, 212, 191, 0.5);
+  background: rgba(13, 148, 136, 0.2);
+  color: #99f6e4;
+}
+
+.user-group-environment-badge--uat {
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  background: rgba(180, 83, 9, 0.18);
+  color: #fde68a;
+}
+
+.user-group-environment-link {
+  width: 24px;
+  height: 1px;
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.user-group-query {
+  align-items: flex-end;
+  padding: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.38);
+}
+
+.user-group-query-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+}
+
+.user-group-query-input {
+  min-height: 44px;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 17px;
+  font-weight: 800;
+}
+
+.user-group-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 0 0 128px;
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid #34d399;
+  border-radius: 7px;
+  background: #059669;
+  color: #ffffff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.user-group-submit:hover:not(:disabled) {
+  background: #10b981;
+}
+
+.user-group-submit:disabled {
+  cursor: wait;
+  opacity: 0.68;
+}
+
+.user-group-error,
+.user-group-environment-warning,
+.user-group-environment-error {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.user-group-error,
+.user-group-environment-error {
+  border: 1px solid rgba(251, 113, 133, 0.34);
+  background: rgba(159, 18, 57, 0.18);
+  color: #fecdd3;
+}
+
+.user-group-environment-warning {
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: rgba(146, 64, 14, 0.16);
+  color: #fde68a;
+}
+
+.user-group-loading,
+.user-group-empty {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-height: 82px;
+  padding: 14px;
+  border: 1px dashed rgba(110, 231, 183, 0.28);
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.24);
+}
+
+.user-group-loading {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.user-group-loading-copy {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.user-group-loading-copy strong,
+.user-group-empty strong {
+  color: #ecfdf5;
+  font-size: 14px;
+}
+
+.user-group-loading-copy span,
+.user-group-empty p {
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.user-group-loading-track {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.user-group-loading-track span {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: inherit;
+  background: #34d399;
+  animation: user-group-loading 1.2s ease-in-out infinite;
+}
+
+@keyframes user-group-loading {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(280%); }
+}
+
+.user-group-empty-mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  border-radius: 7px;
+  background: rgba(5, 150, 105, 0.15);
+  color: #6ee7b7;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.user-group-empty p {
+  margin: 4px 0 0;
+}
+
+.user-group-summary {
+  align-items: stretch;
+  padding: 12px 0;
+  border-top: 1px solid rgba(148, 163, 184, 0.15);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+}
+
+.user-group-summary-identity {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  min-width: 150px;
+}
+
+.user-group-summary-identity span,
+.user-group-result-filter span,
+.user-group-comparison span {
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.user-group-summary-identity strong {
+  color: #f8fafc;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 18px;
+}
+
+.user-group-summary-identity small {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.user-group-comparison {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(72px, 1fr));
+  flex: 1 1 auto;
+  max-width: 420px;
+  border-left: 1px solid rgba(148, 163, 184, 0.15);
+  border-right: 1px solid rgba(148, 163, 184, 0.15);
+}
+
+.user-group-comparison div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.user-group-comparison strong {
+  color: #d1fae5;
+  font-size: 21px;
+}
+
+.user-group-result-filter {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  flex: 0 1 220px;
+  min-width: 150px;
+}
+
+.user-group-result-filter input {
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 6px;
+  outline: 0;
+  background: rgba(2, 6, 23, 0.5);
+  color: #f8fafc;
+  font: inherit;
+  font-size: 12px;
+}
+
+.user-group-result-filter input:focus {
+  border-color: #34d399;
+}
+
+.user-group-environment-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  min-width: 0;
+}
+
+.user-group-environment-result {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.user-group-environment-head {
+  min-height: 50px;
+  padding: 0 2px 9px;
+  border-bottom: 2px solid rgba(148, 163, 184, 0.18);
+}
+
+.user-group-environment-result--sit .user-group-environment-head {
+  border-bottom-color: rgba(45, 212, 191, 0.56);
+}
+
+.user-group-environment-result--uat .user-group-environment-head {
+  border-bottom-color: rgba(251, 191, 36, 0.56);
+}
+
+.user-group-environment-head > div:first-child,
+.user-group-environment-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.user-group-environment-head > div:first-child > span {
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 900;
+}
+
+.user-group-environment-head strong {
+  color: #f8fafc;
+  font-size: 16px;
+}
+
+.user-group-environment-meta {
+  align-items: flex-end;
+  color: #64748b;
+  font-size: 10px;
+}
+
+.user-group-match-list {
+  max-height: 420px;
+  overflow: auto;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  scrollbar-color: rgba(110, 231, 183, 0.34) transparent;
+}
+
+.user-group-match-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 38px;
+  align-items: start;
+  gap: 10px;
+  min-height: 58px;
+  padding: 10px 4px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.11);
+}
+
+.user-group-match-row:last-child {
+  border-bottom: 0;
+}
+
+.user-group-match-id {
+  color: #6ee7b7;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.user-group-environment-result--uat .user-group-match-id {
+  color: #fcd34d;
+}
+
+.user-group-match-copy {
+  min-width: 0;
+}
+
+.user-group-match-copy strong {
+  display: block;
+  color: #e2e8f0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.user-group-match-copy p {
+  display: -webkit-box;
+  margin: 3px 0 0;
+  overflow: hidden;
+  color: #64748b;
+  font-size: 10px;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.user-group-match-type {
+  display: inline-flex;
+  justify-content: center;
+  padding: 2px 4px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 4px;
+  color: #94a3b8;
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.user-group-match-type--realtime {
+  border-color: rgba(52, 211, 153, 0.3);
+  color: #6ee7b7;
+}
+
+.user-group-match-empty {
+  display: grid;
+  place-items: center;
+  min-height: 110px;
+  color: #64748b;
+  font-size: 12px;
+  text-align: center;
 }
 
 .timestamp-tool-section {
@@ -7484,6 +11379,10 @@ h1 {
   gap: 12px;
 }
 
+.monitor-grid--active {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+}
+
 .monitor-card {
   display: flex;
   flex-direction: column;
@@ -7492,6 +11391,76 @@ h1 {
   border-radius: 14px;
   border: 1px solid rgba(148, 163, 184, 0.18);
   background: rgba(2, 6, 23, 0.34);
+}
+
+.monitor-card--result,
+.monitor-card--evidence {
+  min-height: 236px;
+}
+
+.monitor-card--result .field-hint {
+  margin: 2px 0;
+}
+
+.monitor-investigation {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.monitor-investigation-head,
+.monitor-investigation-result-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.monitor-investigation-head strong,
+.monitor-investigation-result-head strong {
+  color: #f8fafc;
+  font-size: 14px;
+}
+
+.monitor-investigation-head p {
+  margin: 4px 0 0;
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.monitor-investigation-input {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.monitor-investigation-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  background: rgba(8, 47, 73, 0.2);
+}
+
+.monitor-investigation-result-head span {
+  color: #94a3b8;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.monitor-investigation-result pre {
+  margin: 0;
+  color: #d7e2f0;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .monitor-card-head {
@@ -7534,6 +11503,18 @@ h1 {
   gap: 8px 12px;
   color: #94a3b8;
   font-size: 12px;
+}
+
+.monitor-log-probe {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(125, 211, 252, 0.2);
+  border-radius: 8px;
+  background: rgba(8, 47, 73, 0.28);
+  color: #bae6fd;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
 }
 
 .monitor-actions {
@@ -7581,10 +11562,6 @@ h1 {
   align-items: center;
 }
 
-.feishu-doc-head {
-  align-items: center;
-}
-
 .knowledge-ingest-head {
   align-items: center;
 }
@@ -7595,10 +11572,6 @@ h1 {
 
 .script-recording-head h3 {
   color: #eef2ff;
-}
-
-.feishu-doc-head h3 {
-  color: #ccfbf1;
 }
 
 .knowledge-ingest-head h3 {
@@ -7619,16 +11592,6 @@ h1 {
   display: block;
   margin-bottom: 5px;
   color: #c4b5fd;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-}
-
-.feishu-doc-eyebrow {
-  display: block;
-  margin-bottom: 5px;
-  color: #5eead4;
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.12em;
@@ -7656,6 +11619,44 @@ h1 {
   font-weight: 700;
 }
 
+.defect-requirement-match-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  margin-top: -2px;
+  padding: 10px 12px;
+  border: 1px solid rgba(125, 211, 252, 0.16);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.42);
+  color: #dbeafe;
+  min-width: 0;
+}
+
+.defect-requirement-match-line--warn {
+  border-color: rgba(251, 191, 36, 0.22);
+  color: #fde68a;
+}
+
+.defect-requirement-match-label {
+  color: #93c5fd;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.defect-requirement-match-line strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.defect-requirement-save {
+  white-space: nowrap;
+}
+
 .script-recording-pill {
   flex: 0 0 auto;
   padding: 7px 11px;
@@ -7663,17 +11664,6 @@ h1 {
   border-radius: 999px;
   background: rgba(99, 102, 241, 0.13);
   color: #ddd6fe;
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.feishu-doc-pill {
-  flex: 0 0 auto;
-  padding: 7px 11px;
-  border: 1px solid rgba(94, 234, 212, 0.24);
-  border-radius: 999px;
-  background: rgba(20, 184, 166, 0.12);
-  color: #99f6e4;
   font-size: 12px;
   font-weight: 700;
 }
@@ -7768,14 +11758,6 @@ h1 {
   font-weight: 700;
 }
 
-.feishu-doc-kicker {
-  display: block;
-  margin-bottom: 10px;
-  color: #5eead4;
-  font-size: 12px;
-  font-weight: 700;
-}
-
 .defect-step-list {
   display: flex;
   flex-wrap: nowrap;
@@ -7822,27 +11804,6 @@ h1 {
   border-radius: 999px;
   background: rgba(99, 102, 241, 0.1);
   color: #e0e7ff;
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.feishu-doc-chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.feishu-doc-chip-row--compact {
-  margin: -2px 0 8px;
-}
-
-.feishu-doc-chip-row span {
-  padding: 5px 9px;
-  border: 1px solid rgba(94, 234, 212, 0.18);
-  border-radius: 999px;
-  background: rgba(20, 184, 166, 0.1);
-  color: #ccfbf1;
   font-size: 12px;
   font-weight: 700;
 }
@@ -8083,160 +12044,6 @@ h1 {
 
 .script-recording-hint {
   margin: 0;
-}
-
-.feishu-doc-links {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid rgba(94, 234, 212, 0.14);
-  border-radius: 16px;
-  background: rgba(15, 23, 42, 0.38);
-}
-
-.feishu-doc-links-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.feishu-doc-links-head p,
-.feishu-doc-link-empty {
-  margin: 0;
-  color: #94a3b8;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.feishu-doc-link-list {
-  display: grid;
-  gap: 8px;
-}
-
-.feishu-doc-link-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 56px;
-  padding: 10px 12px;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  border-radius: 12px;
-  background: rgba(2, 6, 23, 0.32);
-}
-
-.feishu-doc-link-item--selected {
-  border-color: rgba(94, 234, 212, 0.44);
-  background: rgba(20, 184, 166, 0.1);
-}
-
-.feishu-doc-link-select {
-  display: inline-grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid rgba(148, 163, 184, 0.26);
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.72);
-  cursor: pointer;
-}
-
-.feishu-doc-link-select span {
-  width: 12px;
-  height: 12px;
-  border-radius: 999px;
-  background: transparent;
-}
-
-.feishu-doc-link-select--checked {
-  border-color: rgba(94, 234, 212, 0.88);
-  background: rgba(20, 184, 166, 0.16);
-}
-
-.feishu-doc-link-select--checked span {
-  background: #5eead4;
-  box-shadow: 0 0 12px rgba(94, 234, 212, 0.42);
-}
-
-.feishu-doc-link-main {
-  display: grid;
-  gap: 3px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.feishu-doc-link-title {
-  overflow: hidden;
-  color: #99f6e4;
-  font-size: 14px;
-  font-weight: 700;
-  text-decoration: none;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.feishu-doc-link-title:hover {
-  text-decoration: underline;
-}
-
-.feishu-doc-link-time {
-  color: #64748b;
-  font-size: 12px;
-}
-
-.feishu-doc-link-edit {
-  width: min(520px, 100%);
-  min-height: 34px;
-  padding: 7px 9px;
-}
-
-.feishu-doc-link-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-}
-
-.feishu-doc-link-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 1px solid rgba(94, 234, 212, 0.16);
-  border-radius: 9px;
-  background: rgba(15, 23, 42, 0.3);
-  color: #ccfbf1;
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 1;
-  text-decoration: none;
-  cursor: pointer;
-}
-
-.feishu-doc-link-action:hover {
-  border-color: rgba(94, 234, 212, 0.36);
-  background: rgba(20, 184, 166, 0.12);
-}
-
-.feishu-doc-link-remove {
-  min-height: 32px;
-  padding: 0 10px;
-  border: 1px solid rgba(248, 113, 113, 0.22);
-  border-radius: 9px;
-  background: rgba(127, 29, 29, 0.16);
-  color: #fecaca;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.feishu-doc-link-remove:hover {
-  border-color: rgba(252, 165, 165, 0.5);
-  background: rgba(127, 29, 29, 0.26);
 }
 
 .defect-step-index {
@@ -8768,6 +12575,22 @@ h1 {
     display: none;
   }
 
+  .test-lifecycle-strip {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .test-lifecycle-meta {
+    width: 100%;
+  }
+
+  .test-lifecycle-stages {
+    width: 100%;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
   .dialog-composer-footer,
   .dialog-composer-actions {
     align-items: stretch;
@@ -8805,16 +12628,6 @@ h1 {
     grid-template-columns: 1fr;
   }
 
-  .feishu-doc-link-item {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .feishu-doc-link-actions {
-    justify-content: flex-start;
-    flex-wrap: wrap;
-  }
-
   .defect-step-list {
     flex-direction: column;
     align-items: stretch;
@@ -8838,8 +12651,7 @@ h1 {
   .script-recording-head,
   .defect-submit-head,
   .knowledge-workspace-head,
-  .knowledge-ingest-head,
-  .feishu-doc-head {
+  .knowledge-ingest-head {
     align-items: flex-start;
   }
 
@@ -8874,8 +12686,43 @@ h1 {
   .timestamp-tool-grid,
   .timestamp-convert-row,
   .lookup-tool-grid,
-  .lookup-tool-card {
+  .lookup-tool-card,
+  .user-group-environment-grid {
     grid-template-columns: 1fr;
+  }
+
+  .user-group-tool-head,
+  .user-group-query,
+  .user-group-summary {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .user-group-environment-badges {
+    align-self: flex-start;
+  }
+
+  .user-group-submit {
+    flex-basis: auto;
+    width: 100%;
+  }
+
+  .user-group-comparison {
+    width: 100%;
+    max-width: none;
+    min-height: 64px;
+    border: 0;
+    border-top: 1px solid rgba(148, 163, 184, 0.15);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+  }
+
+  .user-group-result-filter {
+    flex-basis: auto;
+    min-width: 0;
+  }
+
+  .user-group-loading-copy {
+    flex-direction: column;
   }
 
   .timestamp-live-values,
